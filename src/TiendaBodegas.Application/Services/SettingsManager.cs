@@ -97,6 +97,7 @@ public class SettingsManager : ISettingsService
 
         var settings = ExecuteInTransaction(() =>
         {
+            _authService?.EnsureActiveSessionUser();
             var current = _settingsRepository.Get();
             current.Update(
                 current.BusinessName,
@@ -141,29 +142,36 @@ public class SettingsManager : ISettingsService
             addiCommissionPercent,
             sistecreditoCommissionPercent);
 
-        var settings = _settingsRepository.Get();
-        var previousCurrency = settings.CurrencyCode.Trim().ToUpperInvariant();
         var targetCurrency = currencyCode.Trim().ToUpperInvariant();
-        if (!string.Equals(previousCurrency, targetCurrency, StringComparison.OrdinalIgnoreCase)
-            && _exchangeRateService != null)
-        {
-            throw new InvalidOperationException(
-                "Para cambiar la moneda principal y convertir el catálogo y los registros financieros utilice UpdateSettingsAsync.");
-        }
 
-        settings.Update(
-            businessName,
-            targetCurrency,
-            defaultLowStockThreshold,
-            themeMode,
-            shippingBaseFee,
-            shippingRatePerKm,
-            shippingRatePerMinute,
-            enabledPaymentMethods,
-            addiCommissionPercent,
-            sistecreditoCommissionPercent,
-            creditFeeMode);
-        _settingsRepository.Save(settings);
+        var settings = ExecuteInTransaction(() =>
+        {
+            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageSettings, "modificar la configuración del negocio");
+
+            var current = _settingsRepository.Get();
+            var previousCurrency = current.CurrencyCode.Trim().ToUpperInvariant();
+            if (!string.Equals(previousCurrency, targetCurrency, StringComparison.OrdinalIgnoreCase)
+                && _exchangeRateService != null)
+            {
+                throw new InvalidOperationException(
+                    "Para cambiar la moneda principal y convertir el catálogo y los registros financieros utilice UpdateSettingsAsync.");
+            }
+
+            current.Update(
+                businessName,
+                targetCurrency,
+                defaultLowStockThreshold,
+                themeMode,
+                shippingBaseFee,
+                shippingRatePerKm,
+                shippingRatePerMinute,
+                enabledPaymentMethods,
+                addiCommissionPercent,
+                sistecreditoCommissionPercent,
+                creditFeeMode);
+            _settingsRepository.Save(current);
+            return current;
+        });
 
         SettingsChanged?.Invoke(settings);
         return settings;

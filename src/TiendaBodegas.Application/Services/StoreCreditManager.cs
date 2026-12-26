@@ -65,6 +65,7 @@ public class StoreCreditManager : IStoreCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureOwner(_authService, "registrar créditos manuales de saldo");
             var (actorGuid, actorName) = ResolveCurrentActorIdentity();
             var summary = string.IsNullOrWhiteSpace(request.ProductSummary)
                 ? "Crédito manual de tienda"
@@ -155,6 +156,7 @@ public class StoreCreditManager : IStoreCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "registrar abonos de cartera");
             var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
                 ? null
                 : request.OperationId.Trim();
@@ -245,6 +247,7 @@ public class StoreCreditManager : IStoreCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCancelStoreCredit, "revertir abonos de créditos propios");
             var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
                 ? null
                 : request.OperationId.Trim();
@@ -374,6 +377,7 @@ public class StoreCreditManager : IStoreCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCancelStoreCredit, "anular créditos propios");
             var account = GetRequiredAccount(accountId);
 
             if (account.DispatchId.HasValue)
@@ -498,6 +502,7 @@ public class StoreCreditManager : IStoreCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "devolver saldo a favor de créditos propios");
             var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
                 ? null
                 : request.OperationId.Trim();
@@ -561,6 +566,7 @@ public class StoreCreditManager : IStoreCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "aplicar saldo a favor a otro crédito propio");
             var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
                 ? null
                 : request.OperationId.Trim();

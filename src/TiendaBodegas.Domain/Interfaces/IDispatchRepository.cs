@@ -40,6 +40,15 @@ public interface IDispatchRepository
     void Update(DispatchOrder order);
 
     /// <summary>
+    /// Atomically persists a logistic status transition only if the persisted row still has <paramref name="expectedStatus"/>.
+    /// </summary>
+    bool TryUpdateStatusTransition(DispatchOrder order, DispatchStatus expectedStatus)
+    {
+        Update(order);
+        return true;
+    }
+
+    /// <summary>
     /// Atomically persists a first-time collection confirmation only if the dispatch is still uncollected, non-legacy, and open.
     /// </summary>
     bool TryPersistCollection(DispatchOrder order)

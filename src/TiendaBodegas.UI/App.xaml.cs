@@ -50,8 +50,7 @@ public partial class App : System.Windows.Application
         {
             dataDirectory = AppDataPaths.ResolveDataDirectory(startupDirectory.CustomDataDirectory);
         }
-        catch (Exception ex) when (startupDirectory.CustomDataDirectory != null
-                                   && ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException)
         {
             MessageBox.Show(
                 $"No se pudo preparar el directorio de datos indicado en --data-dir ({ex.Message}). Se canceló el inicio para proteger la base de datos habitual.",
@@ -292,21 +291,17 @@ public partial class App : System.Windows.Application
         if (string.IsNullOrWhiteSpace(trimmed))
             return new StartupDataDirectoryResolution(false, null, "La ruta indicada en --data-dir no puede estar vacía.");
 
+        if (AppDataPaths.IsUncOrRemotePath(trimmed))
+            return new StartupDataDirectoryResolution(false, null, "No se permite alojar la base operativa SQLite en una ruta de red (UNC) ni en almacenamiento remoto. Use un directorio local.");
+
         if (trimmed.IndexOfAny(['\0', '"', '<', '>', '|', '*', '?']) >= 0)
             return new StartupDataDirectoryResolution(false, null, "La ruta indicada en --data-dir contiene caracteres no permitidos.");
 
         if (!Path.IsPathFullyQualified(trimmed))
             return new StartupDataDirectoryResolution(false, null, "El parámetro --data-dir exige una ruta absoluta completa (no relativa).");
 
-        string fullPath;
-        try
-        {
-            fullPath = Path.GetFullPath(trimmed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return new StartupDataDirectoryResolution(false, null, "La ruta indicada en --data-dir no tiene un formato válido.");
-        }
+        if (!AppDataPaths.TryValidateLocalOperationalDirectory(trimmed, out var fullPath, out var localError))
+            return new StartupDataDirectoryResolution(false, null, localError);
 
         var root = Path.GetPathRoot(fullPath)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         if (string.IsNullOrEmpty(fullPath) || string.Equals(fullPath, root, StringComparison.OrdinalIgnoreCase))
@@ -320,7 +315,8 @@ public partial class App : System.Windows.Application
 
     internal static Mutex AcquireDataDirectoryMutex(string dataDirectory, out bool createdNew)
     {
-        var normalizedPath = Path.GetFullPath(dataDirectory)
+        var canonicalDirectory = AppDataPaths.EnsureLocalOperationalDirectory(dataDirectory);
+        var normalizedPath = Path.GetFullPath(canonicalDirectory)
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             .ToUpperInvariant();
         var hashHex = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalizedPath)));

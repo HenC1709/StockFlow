@@ -82,6 +82,7 @@ public class InventoryManager : IInventoryService
 
         ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "registrar ventas o salidas de inventario");
             var product = GetRequiredProduct(request.ProductId);
 
             var availableStock = GetTotalStockByProduct(request.ProductId);
@@ -233,6 +234,11 @@ public class InventoryManager : IInventoryService
 
         ExecuteInTransaction(() =>
         {
+            if (requireNoPriorMovements)
+                RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "registrar el stock inicial de un producto");
+            else
+                RolePermissions.EnsureAuthenticated(_authService, "registrar entradas de inventario");
+
             var product = GetRequiredProduct(productId);
             if (requireNoPriorMovements && _movementRepository.GetByProductId(productId).Any())
             {
@@ -285,6 +291,7 @@ public class InventoryManager : IInventoryService
 
         ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "registrar salidas de inventario");
             var product = GetRequiredProduct(productId);
 
             var availableStock = GetTotalStockByProduct(productId);
@@ -789,6 +796,7 @@ public class InventoryManager : IInventoryService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "realizar ajustes rápidos de stock");
             var product = GetRequiredProduct(productId);
             var previousStock = GetTotalStockByProduct(productId);
             var cleanNotes = (notes ?? string.Empty).Trim();
@@ -925,6 +933,7 @@ public class InventoryManager : IInventoryService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "crear combos de mercado");
             var aggregatedComponents = request.Components
                 .GroupBy(c => c.ProductId)
                 .Select(g => (ProductId: g.Key, QuantityPerCombo: g.Sum(x => x.QuantityPerCombo)))
@@ -1178,6 +1187,7 @@ public class InventoryManager : IInventoryService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "editar combos de mercado");
             var existingProduct = GetRequiredProduct(request.ComboProductId);
             var oldComponents = _marketComboRepository.GetByComboProductId(existingProduct.Id);
             if (oldComponents.Count == 0)

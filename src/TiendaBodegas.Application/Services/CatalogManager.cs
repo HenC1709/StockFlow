@@ -70,6 +70,7 @@ public class CatalogManager : ICatalogService
         EnsureCanManageCatalog("crear productos en el catálogo");
         return ExecuteInTransaction(() =>
         {
+            EnsureCanManageCatalog("crear productos en el catálogo");
             ValidateProductInputs(name, sku, category, supplierId, purchasePrice, salePrice, minStock, excludeProductId: null);
 
             var product = new Product(name, sku, category, supplierId, purchasePrice, salePrice, minStock);
@@ -103,6 +104,7 @@ public class CatalogManager : ICatalogService
         EnsureCanManageCatalog("editar productos del catálogo");
         ExecuteInTransaction(() =>
         {
+            EnsureCanManageCatalog("editar productos del catálogo");
             var existing = _productRepository.GetById(id)
                 ?? throw new ArgumentException("El producto especificado no existe.", nameof(id));
 
@@ -136,6 +138,7 @@ public class CatalogManager : ICatalogService
         EnsureCanManageCatalog("eliminar productos del catálogo");
         ExecuteInTransaction(() =>
         {
+            EnsureCanManageCatalog("eliminar productos del catálogo");
             var existing = _productRepository.GetById(id)
                 ?? throw new ArgumentException("El producto especificado no existe.", nameof(id));
 
@@ -255,6 +258,7 @@ public class CatalogManager : ICatalogService
         EnsureCanManageCatalog("crear proveedores");
         return ExecuteInTransaction(() =>
         {
+            EnsureCanManageCatalog("crear proveedores");
             ValidateSupplierInputs(name, contact, mainCategory, status, code, excludeSupplierId: null);
 
             var supplier = new Supplier(name, contact, mainCategory, status, code);
@@ -277,6 +281,7 @@ public class CatalogManager : ICatalogService
         EnsureCanManageCatalog("editar proveedores");
         ExecuteInTransaction(() =>
         {
+            EnsureCanManageCatalog("editar proveedores");
             var existing = _supplierRepository.GetById(id)
                 ?? throw new ArgumentException("El proveedor especificado no existe.", nameof(id));
 
@@ -295,6 +300,7 @@ public class CatalogManager : ICatalogService
         EnsureCanManageCatalog("eliminar proveedores");
         ExecuteInTransaction(() =>
         {
+            EnsureCanManageCatalog("eliminar proveedores");
             _ = _supplierRepository.GetById(id)
                 ?? throw new ArgumentException("El proveedor especificado no existe.", nameof(id));
 

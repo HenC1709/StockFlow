@@ -95,6 +95,7 @@ public class DispatchManager : IDispatchService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "crear envíos");
             var product = _productRepository.GetById(request.ProductId)
                 ?? throw new ArgumentException("El producto especificado no existe.", nameof(request));
 
@@ -343,12 +344,15 @@ public class DispatchManager : IDispatchService
         EnsureAdministrator("aprobar envíos");
         return ExecuteInTransaction(() =>
         {
+            EnsureAdministrator("aprobar envíos");
             var order = GetRequiredOrder(dispatchId);
             EnsureLinkedStoreCreditNotCancelled(order, "aprobar");
             var (actorGuid, actor) = ResolveCurrentActorIdentity();
+            var previousStatus = order.Status;
 
             order.Approve(actor, reviewNotes, reviewedByGuid: actorGuid);
-            _dispatchRepository.Update(order);
+            if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
+                throw new InvalidOperationException("El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.");
 
             var currentStock = CalculateProductStock(order.ProductId);
             var detail = string.IsNullOrWhiteSpace(reviewNotes)
@@ -378,12 +382,15 @@ public class DispatchManager : IDispatchService
         EnsureAdministrator("marcar envíos como despachados");
         return ExecuteInTransaction(() =>
         {
+            EnsureAdministrator("marcar envíos como despachados");
             var order = GetRequiredOrder(dispatchId);
             EnsureLinkedStoreCreditNotCancelled(order, "marcar como despachado");
             var (actorGuid, actor) = ResolveCurrentActorIdentity();
+            var previousStatus = order.Status;
 
             order.MarkDispatched(actor, reviewNotes, reviewedByGuid: actorGuid);
-            _dispatchRepository.Update(order);
+            if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
+                throw new InvalidOperationException("El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.");
 
             var currentStock = CalculateProductStock(order.ProductId);
             var detail = string.IsNullOrWhiteSpace(reviewNotes)
@@ -417,6 +424,7 @@ public class DispatchManager : IDispatchService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCollectDispatchPayment, "registrar el cobro de envíos");
             var order = GetRequiredOrder(dispatchId);
             var settings = _settingsService.GetSettings();
             var paymentMethod = effectivePaymentMethod ?? order.SalePaymentMethod;
@@ -472,6 +480,7 @@ public class DispatchManager : IDispatchService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanRefundDispatchPayment, "registrar reembolsos de envíos");
             var order = GetRequiredOrder(dispatchId);
             var settings = _settingsService.GetSettings();
 
@@ -516,12 +525,15 @@ public class DispatchManager : IDispatchService
         EnsureAdministrator("detener envíos");
         return ExecuteInTransaction(() =>
         {
+            EnsureAdministrator("detener envíos");
             var order = GetRequiredOrder(dispatchId);
             var (actorGuid, actor) = ResolveCurrentActorIdentity();
             var shouldRestore = !order.StockRestored;
+            var previousStatus = order.Status;
 
             order.Stop(actor, reason, reviewedByGuid: actorGuid);
-            _dispatchRepository.Update(order);
+            if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
+                throw new InvalidOperationException("El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.");
             CancelLinkedStoreCredit(order, $"Envío #ENV-{order.Id:0000} detenido: {order.ReviewNotes}", actorGuid, actor);
 
             var previousStock = CalculateProductStock(order.ProductId);
@@ -571,12 +583,15 @@ public class DispatchManager : IDispatchService
         EnsureAdministrator("registrar devoluciones de envíos");
         return ExecuteInTransaction(() =>
         {
+            EnsureAdministrator("registrar devoluciones de envíos");
             var order = GetRequiredOrder(dispatchId);
             var (actorGuid, actor) = ResolveCurrentActorIdentity();
             var shouldRestore = !order.StockRestored;
+            var previousStatus = order.Status;
 
             order.MarkReturned(actor, reason, reviewedByGuid: actorGuid);
-            _dispatchRepository.Update(order);
+            if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
+                throw new InvalidOperationException("El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.");
             CancelLinkedStoreCredit(order, $"Devolución envío #ENV-{order.Id:0000}: {order.ReviewNotes}", actorGuid, actor);
 
             var previousStock = CalculateProductStock(order.ProductId);

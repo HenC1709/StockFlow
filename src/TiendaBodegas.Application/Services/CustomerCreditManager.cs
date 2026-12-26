@@ -108,6 +108,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "registrar o actualizar clientes de crédito");
             var nowUtc = _utcNow();
             var (actorGuid, actorName, actorRole) = ResolveCurrentActor();
             var existing = _customerCreditRepository.GetCustomerByCanonicalDocument(parsedDoc.CanonicalValue);
@@ -169,6 +170,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "solicitar autorización de crédito");
             var nowUtc = _utcNow();
             var settings = GetCurrentSettings();
             var currency = CurrencyFormatter.NormalizeCurrencyCode(settings.CurrencyCode);
@@ -256,6 +258,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureOwner(_authService, "aprobar solicitudes de crédito");
             var nowUtc = _utcNow();
             var settings = GetCurrentSettings();
             var businessToday = CreditPricingCalculator.ResolveBusinessDate(settings.BusinessTimeZoneId, nowUtc);
@@ -359,6 +362,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureOwner(_authService, "rechazar solicitudes de crédito");
             var nowUtc = _utcNow();
             var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
             var req = _customerCreditRepository.GetRequestById(command.RequestId)
@@ -413,6 +417,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureOwner(_authService, "modificar cupos de crédito");
             var nowUtc = _utcNow();
             var settings = GetCurrentSettings();
             var currency = CurrencyFormatter.NormalizeCurrencyCode(settings.CurrencyCode);
@@ -515,6 +520,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureOwner(_authService, "suspender líneas de crédito");
             var nowUtc = _utcNow();
             var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
             var customer = GetRequiredCustomer(command.CustomerId);
@@ -550,6 +556,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureOwner(_authService, "reactivar líneas de crédito");
             var nowUtc = _utcNow();
             var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
             var customer = GetRequiredCustomer(command.CustomerId);
@@ -599,6 +606,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureOwner(_authService, "configurar el porcentaje de financiación de crédito propio");
             var nowUtc = _utcNow();
             var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
             var settings = _settingsRepository.Get();

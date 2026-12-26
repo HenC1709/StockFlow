@@ -138,7 +138,7 @@ public static class RolePermissions
         if (authService == null)
             return;
 
-        if (authService.CurrentUser is { } user)
+        if (authService.EnsureActiveSessionUser() is { } user)
         {
             if (!permissionCheck(user.Role))
                 throw new InvalidOperationException($"Solo el empleador (administrador) tiene permiso para {actionDescription}.");
@@ -150,11 +150,17 @@ public static class RolePermissions
     }
 
     /// <summary>
-    /// Enforces that a user is signed in whenever the store has configured user accounts.
+    /// Enforces that an active, non-deactivated user is signed in whenever the store has configured user accounts.
     /// </summary>
     public static void EnsureAuthenticated(IAuthService? authService, string actionDescription)
     {
-        if (authService != null && authService.CurrentUser == null && authService.HasAnyUser())
+        if (authService == null)
+            return;
+
+        if (authService.EnsureActiveSessionUser() != null)
+            return;
+
+        if (authService.HasAnyUser())
             throw new InvalidOperationException($"Debe iniciar sesión para {actionDescription}.");
     }
 
@@ -197,7 +203,7 @@ public static class RolePermissions
         if (authService == null)
             return;
 
-        if (authService.CurrentUser is { } user)
+        if (authService.EnsureActiveSessionUser() is { } user)
         {
             if (!IsOwner(user))
                 throw new InvalidOperationException($"Solo el propietario titular del negocio tiene permiso para {actionDescription}.");

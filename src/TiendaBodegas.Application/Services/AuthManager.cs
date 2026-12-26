@@ -124,10 +124,18 @@ public sealed partial class AuthManager : IAuthService, IUserService
         {
             if (user != null)
             {
-                user.RecordLoginFailure(now, MaxLoginAttempts, LoginLockoutDuration);
-                _users.Update(user);
+                var lockedNow = ExecuteInTransaction(() =>
+                {
+                    var latest = _users.GetByGuid(user.UserGuid);
+                    if (latest == null)
+                        return false;
 
-                if (user.IsLoginLocked(now))
+                    latest.RecordLoginFailure(now, MaxLoginAttempts, LoginLockoutDuration);
+                    _users.Update(latest);
+                    return latest.IsLoginLocked(now);
+                });
+
+                if (lockedNow)
                 {
                     throw new InvalidOperationException(
                         $"Demasiados intentos fallidos. Esta cuenta quedó bloqueada temporalmente durante {(int)LoginLockoutDuration.TotalMinutes} minutos.");
@@ -140,14 +148,23 @@ public sealed partial class AuthManager : IAuthService, IUserService
         if (!user.IsActive)
             throw new InvalidOperationException("La cuenta está desactivada. Contacte a un administrador.");
 
+        var authenticatedUser = user;
         if (user.FailedLoginAttempts > 0 || user.LoginLockedUntilUtc.HasValue)
         {
-            user.ResetLoginLockout();
-            _users.Update(user);
+            authenticatedUser = ExecuteInTransaction(() =>
+            {
+                var latest = _users.GetByGuid(user.UserGuid);
+                if (latest == null || !latest.IsActive)
+                    throw new InvalidOperationException("La cuenta está desactivada. Contacte a un administrador.");
+
+                latest.ResetLoginLockout();
+                _users.Update(latest);
+                return latest;
+            });
         }
 
-        SetCurrent(user);
-        return user;
+        SetCurrent(authenticatedUser);
+        return authenticatedUser;
     }
 
     /// <inheritdoc />
@@ -164,7 +181,7 @@ public sealed partial class AuthManager : IAuthService, IUserService
         if (current == null)
             return true;
 
-        var reloaded = _users.GetAll().FirstOrDefault(u => u.UserGuid == current.UserGuid);
+        var reloaded = _users.GetByGuid(current.UserGuid);
         if (reloaded == null || !reloaded.IsActive)
         {
             Logout();
@@ -173,6 +190,34 @@ public sealed partial class AuthManager : IAuthService, IUserService
 
         SetCurrent(reloaded);
         return true;
+    }
+
+    /// <inheritdoc />
+    public User? EnsureActiveSessionUser()
+    {
+        var current = CurrentUser;
+        if (current == null)
+            return null;
+
+        var persisted = _users.GetByGuid(current.UserGuid);
+        if (persisted == null || !persisted.IsActive)
+        {
+            Logout();
+            throw new InvalidOperationException("La cuenta del usuario actual ya no está activa. Inicie sesión nuevamente.");
+        }
+
+        if (persisted.Role != current.Role
+            || persisted.IsOwner != current.IsOwner
+            || !string.Equals(persisted.DisplayName, current.DisplayName, StringComparison.Ordinal))
+        {
+            SetCurrent(persisted);
+        }
+        else
+        {
+            CurrentUser = persisted;
+        }
+
+        return persisted;
     }
 
     /// <inheritdoc />
@@ -232,8 +277,15 @@ public sealed partial class AuthManager : IAuthService, IUserService
         {
             if (soleAdmin != null)
             {
-                soleAdmin.RecordRecoveryFailure(now, MaxRecoveryAttempts, RecoveryLockoutDuration);
-                _users.Update(soleAdmin);
+                ExecuteInTransaction(() =>
+                {
+                    var latestAdmin = _users.GetByGuid(soleAdmin.UserGuid);
+                    if (latestAdmin == null)
+                        return;
+
+                    latestAdmin.RecordRecoveryFailure(now, MaxRecoveryAttempts, RecoveryLockoutDuration);
+                    _users.Update(latestAdmin);
+                });
             }
 
             throw new InvalidOperationException(InvalidRecoveryMessage);
@@ -241,10 +293,26 @@ public sealed partial class AuthManager : IAuthService, IUserService
 
         // Rotate the key on use so a previously viewed or entered recovery key cannot be replayed.
         var rotatedKey = GenerateMasterRecoveryKey();
-        soleAdmin!.SetPasswordHash(_hasher.Hash(newPassword));
-        soleAdmin.SetRecoveryKeyHash(_hasher.Hash(NormalizeRecoveryKey(rotatedKey)));
-        soleAdmin.ResetLoginLockout();
-        _users.Update(soleAdmin);
+        var newPasswordHash = _hasher.Hash(newPassword);
+        var newRecoveryHash = _hasher.Hash(NormalizeRecoveryKey(rotatedKey));
+
+        ExecuteInTransaction(() =>
+        {
+            var latestAdmin = _users.GetByGuid(soleAdmin!.UserGuid);
+            if (latestAdmin == null || !latestAdmin.IsActive)
+                throw new InvalidOperationException(InvalidRecoveryMessage);
+
+            if (latestAdmin.IsRecoveryLocked(now))
+                throw new InvalidOperationException("Demasiados intentos de recuperación fallidos. Espere 15 minutos antes de intentar de nuevo.");
+
+            if (!string.Equals(latestAdmin.RecoveryKeyHash, candidateHash, StringComparison.Ordinal))
+                throw new InvalidOperationException(InvalidRecoveryMessage);
+
+            latestAdmin.SetPasswordHash(newPasswordHash);
+            latestAdmin.SetRecoveryKeyHash(newRecoveryHash);
+            latestAdmin.ResetLoginLockout();
+            _users.Update(latestAdmin);
+        });
 
         return rotatedKey;
     }
@@ -265,31 +333,42 @@ public sealed partial class AuthManager : IAuthService, IUserService
             throw new InvalidOperationException("El rol de administrador es exclusivo del empleador titular creado en la configuración inicial.");
 
         var user = BuildUser(username, displayName, password, role);
-        _users.Add(user);
-        return user;
+        return ExecuteInTransaction(() =>
+        {
+            RequireAdministrator();
+            if (_users.GetByUsername(user.Username) != null)
+                throw new InvalidOperationException("Ya existe un usuario con ese nombre.");
+
+            _users.Add(user);
+            return user;
+        });
     }
 
     /// <inheritdoc />
     public void SetActive(int userId, bool isActive)
     {
         RequireAdministrator();
-        var user = _users.GetById(userId) ?? throw new InvalidOperationException("El usuario no existe.");
-
-        if (!isActive)
+        ExecuteInTransaction(() =>
         {
-            if (CurrentUser?.Id == user.Id)
-                throw new InvalidOperationException("No puede desactivar su propia cuenta.");
+            var actor = RequireAdministrator();
+            var user = _users.GetById(userId) ?? throw new InvalidOperationException("El usuario no existe.");
 
-            if (user.Role == UserRole.Administrator
-                && user.IsActive
-                && _users.GetAll().Count(u => u.Role == UserRole.Administrator && u.IsActive) <= 1)
+            if (!isActive)
             {
-                throw new InvalidOperationException("Debe existir al menos un administrador activo.");
-            }
-        }
+                if (actor.Id == user.Id)
+                    throw new InvalidOperationException("No puede desactivar su propia cuenta.");
 
-        user.SetActive(isActive);
-        _users.Update(user);
+                if (user.Role == UserRole.Administrator
+                    && user.IsActive
+                    && _users.GetAll().Count(u => u.Role == UserRole.Administrator && u.IsActive) <= 1)
+                {
+                    throw new InvalidOperationException("Debe existir al menos un administrador activo.");
+                }
+            }
+
+            user.SetActive(isActive);
+            _users.Update(user);
+        });
     }
 
     /// <inheritdoc />
@@ -297,17 +376,23 @@ public sealed partial class AuthManager : IAuthService, IUserService
     {
         RequireAdministrator();
         ValidatePassword(newPassword);
-        var user = _users.GetById(userId) ?? throw new InvalidOperationException("El usuario no existe.");
-        user.SetPasswordHash(_hasher.Hash(newPassword));
-        user.ResetLoginLockout();
-        _users.Update(user);
+        var passwordHash = _hasher.Hash(newPassword);
+
+        ExecuteInTransaction(() =>
+        {
+            RequireAdministrator();
+            var user = _users.GetById(userId) ?? throw new InvalidOperationException("El usuario no existe.");
+            user.SetPasswordHash(passwordHash);
+            user.ResetLoginLockout();
+            _users.Update(user);
+        });
     }
 
     /// <inheritdoc />
     public bool HasAdminRecoveryKey()
     {
-        RequireAdministrator();
-        var admin = _users.GetById(CurrentUser!.Id) ?? CurrentUser;
+        var actor = RequireAdministrator();
+        var admin = _users.GetById(actor.Id) ?? actor;
         return admin.HasRecoveryKey;
     }
 
@@ -315,13 +400,21 @@ public sealed partial class AuthManager : IAuthService, IUserService
     public string RotateAdminRecoveryKey()
     {
         RequireAdministrator();
-        var admin = _users.GetById(CurrentUser!.Id)
-            ?? throw new InvalidOperationException("No se encontró la cuenta del administrador.");
-
         var recoveryKey = GenerateMasterRecoveryKey();
-        admin.SetRecoveryKeyHash(_hasher.Hash(NormalizeRecoveryKey(recoveryKey)));
-        _users.Update(admin);
-        CurrentUser = admin;
+        var keyHash = _hasher.Hash(NormalizeRecoveryKey(recoveryKey));
+
+        var updatedAdmin = ExecuteInTransaction(() =>
+        {
+            var actor = RequireAdministrator();
+            var admin = _users.GetById(actor.Id)
+                ?? throw new InvalidOperationException("No se encontró la cuenta del administrador.");
+
+            admin.SetRecoveryKeyHash(keyHash);
+            _users.Update(admin);
+            return admin;
+        });
+
+        CurrentUser = updatedAdmin;
         return recoveryKey;
     }
 
@@ -404,11 +497,25 @@ public sealed partial class AuthManager : IAuthService, IUserService
             throw new InvalidOperationException("La contraseña es demasiado simple. Use una combinación más variada de caracteres.");
     }
 
-    private void RequireAdministrator()
+    private User RequireAdministrator()
     {
-        if (CurrentUser is not { Role: UserRole.Administrator })
+        var active = EnsureActiveSessionUser();
+        if (active is not { Role: UserRole.Administrator })
             throw new InvalidOperationException("Solo un administrador puede gestionar usuarios.");
+
+        return active;
     }
+
+    private void ExecuteInTransaction(Action work)
+    {
+        if (_unitOfWork != null)
+            _unitOfWork.ExecuteInTransaction(work);
+        else
+            work();
+    }
+
+    private T ExecuteInTransaction<T>(Func<T> work) =>
+        _unitOfWork != null ? _unitOfWork.ExecuteInTransaction(work) : work();
 
     private void SetCurrent(User? user)
     {

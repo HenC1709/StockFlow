@@ -44,6 +44,13 @@ public interface IAuthService
     bool RevalidateCurrentSession() => CurrentUser != null;
 
     /// <summary>
+    /// Verifies against the authoritative user store that the active session user still exists and is active,
+    /// returning the latest persisted <see cref="User"/> snapshot (or <c>null</c> when unauthenticated).
+    /// Signs out and throws <see cref="InvalidOperationException"/> if the account was deactivated or removed.
+    /// </summary>
+    User? EnsureActiveSessionUser() => CurrentUser;
+
+    /// <summary>
     /// Returns the last remembered login username stored on this device, if any.
     /// </summary>
     string? GetRememberedUsername();

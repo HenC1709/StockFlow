@@ -37,7 +37,7 @@ public class SqliteDataContext : IDisposable
     /// </summary>
     public SqliteDataContext(string? dataDirectory = null)
     {
-        DataDirectory = AppDataPaths.ResolveDataDirectory(dataDirectory);
+        DataDirectory = AppDataPaths.EnsureLocalOperationalDirectory(AppDataPaths.ResolveDataDirectory(dataDirectory));
 
         DatabasePath = Path.Combine(DataDirectory, "tiendabodegas.db");
         ConnectionString = new SqliteConnectionStringBuilder

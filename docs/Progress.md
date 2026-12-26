@@ -1,7 +1,7 @@
 # Progress — StockFlow (`TiendaBodegas`)
 
 Bitácora de avance del proyecto. Sirve para retomar el trabajo sin perder contexto.
-Última actualización: 2026-12-25 · Rama actual: `main` (base `8634a9b`, con cambios locales de estabilización E8.1 y E8.2 pendientes de consolidación en Git tras aceptación manual).
+Última actualización: 2026-12-25 · Rama actual: `feat/e8-lan-consolidation` (sobre `main` `a88879d`).
 
 Fuente de requerimientos: `TiendaBodegas — Visión, Roadmap y MVPs (WPF).docx` y `docs/plan-refactor-ui-proveedores.md` (ignorados en Git).
 
@@ -19,9 +19,10 @@ Fuente de requerimientos: `TiendaBodegas — Visión, Roadmap y MVPs (WPF).docx`
 | Extensiones de documentos (`N1`–`N3`: Ticket 80 mm, PDF, Excel) | **Completado** (`N1`, `N2` y `N3`) | `feat/r8-print-and-pdf-export` | 61/61 |
 | MVP 5 — SQLite, observabilidad y release (`N4`–`N7`) | **Completado** (`N4`, `N5`, `N6` y `N7`) | `feat/r8-print-and-pdf-export` | 65/65 |
 | Auditoría técnica (`AUD-001`–`AUD-038`) y E7 (Analítica y depuración visual) | **Completado** | `main` (`14eed81`) | 337/337 |
-| E8.1: Cierre de caja por turno y conciliación financiera de envíos | **Aprobado técnicamente** (pendiente aceptación manual y consolidación en Git) | `main` (`111b947`, `8634a9b` + lote E8.1-F/F2) | 368/368 |
-| E8.2: Líneas de crédito del propietario y ventas financiadas | **Aprobado técnicamente** (pendiente aceptación manual y consolidación en Git) | `main` (`78ea838`, `8634a9b` + estabilización) | 368/368 |
-| E8.3 y E8.4 | **Pendiente** (en espera de aceptación manual y consolidación Git de E8.1/E8.2) | - | - |
+| E8.1: Cierre de caja por turno y conciliación financiera de envíos | **Aprobado técnicamente** | `main` (`8634a9b`, `a88879d`) | 368/368 |
+| E8.2: Líneas de crédito del propietario y ventas financiadas | **Aprobado técnicamente** | `main` (`78ea838`, `8634a9b`) | 368/368 |
+| E8.3: Auditoría técnica y operativa LAN | **Completado** (diagnóstico aprobado + `DEC-01` a `DEC-04`) | `feat/e8-lan-consolidation` | 368/368 |
+| E8.4: Operación multi-equipo LAN (Lote 0 autorizado) | **Lote 0 completado**; Lotes 1 a 4 pendientes de autorización | `feat/e8-lan-consolidation` | 378/378 |
 
 Última verificación conocida: `dotnet build TiendaBodegas.slnx --no-restore -m:1 -nr:false -v minimal` con `0` errores y `0` advertencias; `dotnet test TiendaBodegas.slnx --no-build -m:1 -nr:false --verbosity minimal` con `368/368` pruebas superadas, migración SQLite `v29` no destructiva y cobertura visual STA en Claro y Oscuro (2026-12-25).
 
@@ -121,8 +122,9 @@ Paquetes NuGet principales: `CommunityToolkit.Mvvm 8.4.0`, `Microsoft.Extensions
 - [x] **E7 (Analítica avanzada y depuración visual):** gráficos nativos WPF en Dashboard (`7D`, `30D`, `90D`, mix de medios de pago y top 5 productos), refinamiento del tema Claro en piedra cálida (WCAG AA `>= 4.5:1`) y cobertura visual STA en Claro y Oscuro (`337/337`).
 - [x] **E8.1 (Cierre de caja por turno y conciliación financiera de envíos):** aprobado técnicamente (`368/368`, migración SQLite `v29` no destructiva). Incluye cierre por empleado con base inicial, continuidad entre turnos y días comerciales, historial inmutable en Auditoría, ticket térmico de 80 mm, separación estricta entre logística y cobro/reembolso de envíos (`Registrar cobro` y `Registrar reembolso` con diálogo modal de medio efectivo), prevención atómica de duplicados bajo concurrencia y protección conservadora de envíos históricos pre-v29. Pendiente aceptación manual interactiva y consolidación en Git.
 - [x] **E8.2 (Líneas de crédito gobernadas por propietario y ventas financiadas):** aprobado técnicamente (`368/368`). Incluye cupos autorizados, aumentos programados, solicitudes de autorización, ventas financiadas con tasa legal E.A., consistencia de morosidad con días de gracia unificados, conciliación de saldos a favor en cierre de caja y conversión monetaria integral transaccional preservando cierres históricos. Pendiente aceptación manual interactiva y consolidación en Git.
-- [ ] **E8.3 y E8.4 (Backlog activo):** pendientes hasta completar la aceptación manual interactiva de E8.1/E8.2 y consolidar los cambios en Git.
-- [ ] **E3 y E9 (Backlog diferido):** multi-bodega (**E3**) y consolidación de auditoría LAN (**E9**).
+- [x] **E8.3 (Auditoría técnica y operativa LAN):** diagnóstico técnico completado y aprobado (`DEC-01` anfitrión local + clientes WPF sobre única SQLite; `DEC-02` ASP.NET Core / Kestrel vía `FrameworkReference` reservado a Lote 2; `DEC-03` HTTPS autofirmado con *pinning* reservado a Lote 2; `DEC-04` migración SQLite `v30` conceptual reservada a autorización de Lote 1; `LAN-009` elevado a `P1` para operaciones financieras de resultado desconocido tras cortes de transporte, reservado a Lote 4). La consolidación por paquetes JSON deja de ser la arquitectura principal de operación LAN.
+- [ ] **E8.4 (Operación multi-equipo LAN):** en curso **Lote 0** (endurecimiento local: bloqueo UNC/red para SQLite operativo, revocación transversal de sesiones desactivadas en el límite transaccional, atomicidad en `AuthManager`/`SettingsManager` y guardas condicionales en transiciones de envíos). Lotes 1 a 4 pendientes de autorización secuencial.
+- [ ] **E3 y E9 (Backlog diferido):** multi-bodega (**E3**) y configuración inicial guiada (**E9**).
 
 ---
 

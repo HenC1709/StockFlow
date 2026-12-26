@@ -202,6 +202,35 @@ public class SqliteDispatchRepository : IDispatchRepository
     }
 
     /// <inheritdoc />
+    public bool TryUpdateStatusTransition(DispatchOrder order, DispatchStatus expectedStatus)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+
+        using var lease = _context.AcquireConnection();
+        using var command = lease.CreateCommand();
+        command.CommandText = """
+            UPDATE Dispatches SET
+                UpdatedAt = @UpdatedAt,
+                Status = @Status,
+                ReviewedBy = @ReviewedBy,
+                ReviewedByGuid = @ReviewedByGuid,
+                ReviewNotes = @ReviewNotes,
+                StockRestored = @StockRestored
+            WHERE Id = @Id
+              AND Status = @ExpectedStatus;
+            """;
+        command.Parameters.AddWithValue("@Id", order.Id);
+        command.Parameters.AddWithValue("@ExpectedStatus", (int)expectedStatus);
+        command.Parameters.AddWithValue("@UpdatedAt", order.UpdatedAt.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("@Status", (int)order.Status);
+        command.Parameters.AddWithValue("@ReviewedBy", order.ReviewedBy);
+        command.Parameters.AddWithValue("@ReviewedByGuid", order.ReviewedByGuid.HasValue ? order.ReviewedByGuid.Value.ToString("D") : string.Empty);
+        command.Parameters.AddWithValue("@ReviewNotes", order.ReviewNotes);
+        command.Parameters.AddWithValue("@StockRestored", order.StockRestored ? 1 : 0);
+        return command.ExecuteNonQuery() == 1;
+    }
+
+    /// <inheritdoc />
     public bool TryPersistCollection(DispatchOrder order)
     {
         ArgumentNullException.ThrowIfNull(order);

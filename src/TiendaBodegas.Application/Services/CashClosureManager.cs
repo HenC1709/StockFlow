@@ -132,6 +132,7 @@ public sealed class CashClosureManager : ICashClosureService
 
         return ExecuteInTransaction(() =>
         {
+            RolePermissions.EnsureAuthenticated(_authService, "registrar un cierre de caja");
             var (targetGuid, targetName) = ResolveTargetEmployee(request.EmployeeGuid);
 
             if (_closureRepository.HasOverlappingPeriod(targetGuid, request.PeriodStart, request.PeriodEnd))
