@@ -488,11 +488,23 @@ public sealed class CustomerCreditGovernanceTests : IDisposable
         Assert.Equal(350_000m, profile.UsedCredit);
         Assert.Equal(150_000m, profile.AvailableCredit);
 
-        // Re-submitting the winning OperationId must be rejected cleanly without deducting extra stock or double-consuming quota.
-        Assert.Throws<InvalidOperationException>(() =>
+        // Re-submitting the winning OperationId with the identical payload recovers the confirmed sale without repeating effects (DEC-L1-01).
+        var replayed = creditService.CreateAuthorizedCreditSale(new CreateAuthorizedCreditSaleRequest(
+            customer.CustomerId,
+            [new CreditSaleItemRequest(product.Id, 1)],
+            2,
+            InstallmentFrequency.Monthly,
+            OperationId: winner.OpId));
+        Assert.Equal(winner.Account!.Id, replayed.Id);
+        Assert.Equal(winner.Account.OriginalAmount, replayed.OriginalAmount);
+        Assert.Equal(9, inventory.GetTotalStockByProduct(product.Id));
+        Assert.Equal(350_000m, creditService.LookupCustomerByDocument(CustomerDocumentType.Cc, "1099887766")!.UsedCredit);
+
+        // Reusing the same OperationId with a different payload must fail with IdempotencyConflictException.
+        Assert.Throws<TiendaBodegas.Domain.Exceptions.IdempotencyConflictException>(() =>
             creditService.CreateAuthorizedCreditSale(new CreateAuthorizedCreditSaleRequest(
                 customer.CustomerId,
-                [new CreditSaleItemRequest(product.Id, 1)],
+                [new CreditSaleItemRequest(product.Id, 2)],
                 2,
                 InstallmentFrequency.Monthly,
                 OperationId: winner.OpId)));
@@ -1085,7 +1097,7 @@ public sealed class CustomerCreditGovernanceTests : IDisposable
                 createCmd.ExecuteNonQuery();
             }
 
-            for (var v = 26; v <= 29; v++)
+            for (var v = 26; v <= 30; v++)
             {
                 using var skipCmd = conn.CreateCommand();
                 skipCmd.CommandText = "INSERT INTO SchemaVersions (Version, Description, AppliedAtUtc) VALUES (@V, 'placeholder', '2026-01-01T00:00:00Z');";
@@ -1138,7 +1150,7 @@ public sealed class CustomerCreditGovernanceTests : IDisposable
         using (var provider1 = BuildProviderAtDir(dbDir, () => fixedClockUtc))
         {
             var dataContext = provider1.GetRequiredService<SqliteDataContext>();
-            Assert.Equal(Enumerable.Range(1, 29).ToArray(), SqliteSchemaMigrator.GetAppliedVersions(dataContext).ToArray());
+            Assert.Equal(Enumerable.Range(1, 30).ToArray(), SqliteSchemaMigrator.GetAppliedVersions(dataContext).ToArray());
 
             var auth = provider1.GetRequiredService<IAuthService>();
             var userRepo = provider1.GetRequiredService<IUserRepository>();

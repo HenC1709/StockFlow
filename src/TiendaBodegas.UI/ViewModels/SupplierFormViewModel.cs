@@ -1,5 +1,3 @@
-using System.Data.Common;
-using System.IO;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using TiendaBodegas.Application.Interfaces;
@@ -20,6 +18,10 @@ public partial class SupplierFormViewModel : ValidatableViewModel
 {
     private readonly ICatalogService _catalogService;
     private readonly int? _editingSupplierId;
+    private string _pendingOperationId = Guid.NewGuid().ToString("N");
+
+    /// <summary>Stable operation key preserved across retries for supplier creation.</summary>
+    public string PendingOperationId => _pendingOperationId;
 
     [ObservableProperty]
     private string _code = string.Empty;
@@ -144,18 +146,21 @@ public partial class SupplierFormViewModel : ValidatableViewModel
                     Contact,
                     MainCategory,
                     SelectedStatus,
-                    Code);
+                    Code,
+                    operationId: _pendingOperationId);
             }
 
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             RequestClose?.Invoke(true);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             FormError = ex.Message;
         }
-        catch (Exception ex) when (ex is DbException or IOException)
+        catch (Exception)
         {
-            FormError = "No se pudo guardar el proveedor por un error de almacenamiento. Inténtalo de nuevo.";
+            FormError = "No se pudo confirmar si el proveedor se guardó por un error de almacenamiento. Reintente guardar para verificar o completar sin duplicar.";
         }
     }
 

@@ -4,6 +4,7 @@ using TiendaBodegas.Application.DTOs;
 using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Application.Services;
@@ -25,6 +26,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
     private readonly IUserRepository? _userRepository;
     private readonly IUnitOfWork? _unitOfWork;
     private readonly Func<DateTime> _utcNow;
+    private readonly IdempotencyCoordinator _idempotency;
 
     public CustomerCreditManager(
         ICustomerCreditRepository customerCreditRepository,
@@ -37,7 +39,8 @@ public sealed class CustomerCreditManager : ICustomerCreditService
         IAuthService? authService = null,
         IUserRepository? userRepository = null,
         IUnitOfWork? unitOfWork = null,
-        Func<DateTime>? utcNow = null)
+        Func<DateTime>? utcNow = null,
+        IIdempotencyRepository? idempotencyRepository = null)
     {
         _customerCreditRepository = customerCreditRepository ?? throw new ArgumentNullException(nameof(customerCreditRepository));
         _storeCreditRepository = storeCreditRepository ?? throw new ArgumentNullException(nameof(storeCreditRepository));
@@ -50,6 +53,7 @@ public sealed class CustomerCreditManager : ICustomerCreditService
         _userRepository = userRepository;
         _unitOfWork = unitOfWork;
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
+        _idempotency = new IdempotencyCoordinator(idempotencyRepository, authService, unitOfWork, _utcNow);
     }
 
     /// <inheritdoc />
@@ -168,67 +172,77 @@ public sealed class CustomerCreditManager : ICustomerCreditService
         if (request.RequestedLimit <= 0m)
             throw new ArgumentOutOfRangeException(nameof(request), "El cupo solicitado debe ser mayor a cero.");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "solicitar autorización de crédito");
-            var nowUtc = _utcNow();
-            var settings = GetCurrentSettings();
-            var currency = CurrencyFormatter.NormalizeCurrencyCode(settings.CurrencyCode);
-            var customer = GetRequiredCustomer(request.CustomerId);
-            var (actorGuid, actorName, actorRole) = ResolveCurrentActor();
-            var resolvedActorGuid = actorGuid ?? Guid.NewGuid();
-
-            var profile = BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: true);
-
-            if (profile.HasPendingRequest)
-                throw new InvalidOperationException("Este cliente ya tiene una solicitud de crédito pendiente de revisión por el propietario.");
-
-            if (profile.LineStatus == CreditLineStatus.Suspended)
-                throw new InvalidOperationException("La línea de crédito está suspendida. Solo el propietario puede reactivarla.");
-
-            var kind = profile.HasActiveLine
-                ? CreditRequestKind.LimitIncrease
-                : CreditRequestKind.InitialAuthorization;
-
-            if (kind == CreditRequestKind.LimitIncrease)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditRequestSubmit,
+            request.OperationId,
+            () => new
             {
-                if (profile.IsDelinquent)
-                    throw new InvalidOperationException("No se puede solicitar aumento de cupo mientras el cliente tenga créditos vencidos en mora.");
+                request.CustomerId,
+                RequestedLimit = IdempotencyRequestHasher.ExactDecimal(request.RequestedLimit),
+                Justification = IdempotencyRequestHasher.PreservedTrim(request.Justification)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthenticated(_authService, "solicitar autorización de crédito"),
+            executeMutation: () =>
+            {
+                var nowUtc = _utcNow();
+                var settings = GetCurrentSettings();
+                var currency = CurrencyFormatter.NormalizeCurrencyCode(settings.CurrencyCode);
+                var customer = GetRequiredCustomer(request.CustomerId);
+                var (actorGuid, actorName, actorRole) = ResolveCurrentActor();
+                var resolvedActorGuid = actorGuid ?? Guid.NewGuid();
 
-                if (request.RequestedLimit <= profile.ApprovedLimit)
-                    throw new ArgumentOutOfRangeException(nameof(request), "Para solicitar aumento de cupo, el valor solicitado debe ser mayor al cupo vigente.");
-            }
+                var profile = BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: true);
 
-            var entity = new CreditAuthorizationRequest(
-                customerId: customer.Id,
-                requestKind: kind,
-                requestedLimit: request.RequestedLimit,
-                currencyCode: currency,
-                justification: request.Justification,
-                requestedByGuid: resolvedActorGuid,
-                requestedByName: actorName,
-                requestedAtUtc: nowUtc);
+                if (profile.HasPendingRequest)
+                    throw new InvalidOperationException("Este cliente ya tiene una solicitud de crédito pendiente de revisión por el propietario.");
 
-            _customerCreditRepository.AddRequest(entity);
+                if (profile.LineStatus == CreditLineStatus.Suspended)
+                    throw new InvalidOperationException("La línea de crédito está suspendida. Solo el propietario puede reactivarla.");
 
-            _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                eventType: "RequestCreated",
-                actorGuid: actorGuid,
-                actorName: actorName,
-                actorRole: actorRole,
-                customerId: customer.Id,
-                creditLineId: profile.CreditLineId,
-                requestId: entity.Id,
-                previousValueJson: SerializeJson(new { profile.LineStatus, profile.ApprovedLimit }),
-                newValueJson: SerializeJson(new { RequestKind = kind.ToString(), entity.RequestedLimit }),
-                currencyCode: currency,
-                notes: string.IsNullOrWhiteSpace(entity.Justification)
-                    ? $"Solicitud {kind} por {CurrencyFormatter.Format(entity.RequestedLimit, currency)} para {customer.FullName}."
-                    : entity.Justification,
-                occurredAtUtc: nowUtc));
+                var kind = profile.HasActiveLine
+                    ? CreditRequestKind.LimitIncrease
+                    : CreditRequestKind.InitialAuthorization;
 
-            return ToRequestDto(entity, customer);
-        });
+                if (kind == CreditRequestKind.LimitIncrease)
+                {
+                    if (profile.IsDelinquent)
+                        throw new InvalidOperationException("No se puede solicitar aumento de cupo mientras el cliente tenga créditos vencidos en mora.");
+
+                    if (request.RequestedLimit <= profile.ApprovedLimit)
+                        throw new ArgumentOutOfRangeException(nameof(request), "Para solicitar aumento de cupo, el valor solicitado debe ser mayor al cupo vigente.");
+                }
+
+                var entity = new CreditAuthorizationRequest(
+                    customerId: customer.Id,
+                    requestKind: kind,
+                    requestedLimit: request.RequestedLimit,
+                    currencyCode: currency,
+                    justification: request.Justification,
+                    requestedByGuid: resolvedActorGuid,
+                    requestedByName: actorName,
+                    requestedAtUtc: nowUtc);
+
+                _customerCreditRepository.AddRequest(entity);
+
+                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                    eventType: "RequestCreated",
+                    actorGuid: actorGuid,
+                    actorName: actorName,
+                    actorRole: actorRole,
+                    customerId: customer.Id,
+                    creditLineId: profile.CreditLineId,
+                    requestId: entity.Id,
+                    previousValueJson: SerializeJson(new { profile.LineStatus, profile.ApprovedLimit }),
+                    newValueJson: SerializeJson(new { RequestKind = kind.ToString(), entity.RequestedLimit }),
+                    currencyCode: currency,
+                    notes: string.IsNullOrWhiteSpace(entity.Justification)
+                        ? $"Solicitud {kind} por {CurrencyFormatter.Format(entity.RequestedLimit, currency)} para {customer.FullName}."
+                        : entity.Justification,
+                    occurredAtUtc: nowUtc));
+
+                return ToRequestDto(entity, customer);
+            },
+            extractEntityInfo: dto => ("CreditAuthorizationRequest", dto.Id));
     }
 
     /// <inheritdoc />
@@ -256,102 +270,112 @@ public sealed class CustomerCreditManager : ICustomerCreditService
         if (command.ApprovedLimit <= 0m)
             throw new ArgumentOutOfRangeException(nameof(command), "El cupo aprobado debe ser mayor a cero.");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureOwner(_authService, "aprobar solicitudes de crédito");
-            var nowUtc = _utcNow();
-            var settings = GetCurrentSettings();
-            var businessToday = CreditPricingCalculator.ResolveBusinessDate(settings.BusinessTimeZoneId, nowUtc);
-            var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
-
-            var req = _customerCreditRepository.GetRequestById(command.RequestId)
-                ?? throw new ArgumentException("La solicitud de crédito especificada no existe.", nameof(command));
-            var customer = GetRequiredCustomer(req.CustomerId);
-            var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id);
-            if (line != null)
-                ApplyDueScheduledIncreaseInternal(line, businessToday, nowUtc);
-
-            var prevLimit = line?.ApprovedLimit ?? 0m;
-            var prevStatus = line?.Status ?? CreditLineStatus.NotAuthorized;
-
-            req.Approve(command.ApprovedLimit, ownerGuid, ownerName, command.ReviewNotes, nowUtc);
-
-            if (line == null)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditRequestApprove,
+            command.OperationId,
+            () => new
             {
-                line = new CustomerCreditLine(customer.Id, req.CurrencyCode, nowUtc);
-                line.ApproveInitial(req.ApprovedLimit!.Value, req.CurrencyCode, ownerGuid, ownerName, nowUtc);
-                _customerCreditRepository.AddCreditLine(line);
-                _customerCreditRepository.UpdateRequest(req);
-
-                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                    eventType: "RequestApproved",
-                    actorGuid: ownerGuid,
-                    actorName: ownerName,
-                    actorRole: ownerRole,
-                    customerId: customer.Id,
-                    creditLineId: line.Id,
-                    requestId: req.Id,
-                    previousValueJson: SerializeJson(new { Status = prevStatus.ToString(), ApprovedLimit = prevLimit }),
-                    newValueJson: SerializeJson(new { Status = line.Status.ToString(), line.ApprovedLimit }),
-                    currencyCode: line.CurrencyCode,
-                    notes: string.IsNullOrWhiteSpace(command.ReviewNotes)
-                        ? $"Línea autorizada inicialmente por {CurrencyFormatter.Format(line.ApprovedLimit, line.CurrencyCode)}."
-                        : command.ReviewNotes,
-                    occurredAtUtc: nowUtc));
-            }
-            else if (line.Status != CreditLineStatus.Active)
+                command.RequestId,
+                ApprovedLimit = IdempotencyRequestHasher.ExactDecimal(command.ApprovedLimit),
+                ReviewNotes = IdempotencyRequestHasher.PreservedTrim(command.ReviewNotes)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureOwner(_authService, "aprobar solicitudes de crédito"),
+            executeMutation: () =>
             {
-                line.ApproveInitial(req.ApprovedLimit!.Value, req.CurrencyCode, ownerGuid, ownerName, nowUtc);
-                _customerCreditRepository.UpdateCreditLine(line);
-                _customerCreditRepository.UpdateRequest(req);
+                var nowUtc = _utcNow();
+                var settings = GetCurrentSettings();
+                var businessToday = CreditPricingCalculator.ResolveBusinessDate(settings.BusinessTimeZoneId, nowUtc);
+                var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
 
-                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                    eventType: "RequestApproved",
-                    actorGuid: ownerGuid,
-                    actorName: ownerName,
-                    actorRole: ownerRole,
-                    customerId: customer.Id,
-                    creditLineId: line.Id,
-                    requestId: req.Id,
-                    previousValueJson: SerializeJson(new { Status = prevStatus.ToString(), ApprovedLimit = prevLimit }),
-                    newValueJson: SerializeJson(new { Status = line.Status.ToString(), line.ApprovedLimit }),
-                    currencyCode: line.CurrencyCode,
-                    notes: string.IsNullOrWhiteSpace(command.ReviewNotes)
-                        ? $"Línea autorizada por {CurrencyFormatter.Format(line.ApprovedLimit, line.CurrencyCode)}."
-                        : command.ReviewNotes,
-                    occurredAtUtc: nowUtc));
-            }
-            else
-            {
-                // Limit increases on an active line take effect on the next business calendar day.
-                var effectiveDate = businessToday.AddDays(1);
-                line.ScheduleIncrease(req.ApprovedLimit!.Value, effectiveDate, ownerGuid, ownerName, nowUtc);
-                _customerCreditRepository.UpdateCreditLine(line);
-                _customerCreditRepository.UpdateRequest(req);
+                var req = _customerCreditRepository.GetRequestById(command.RequestId)
+                    ?? throw new ArgumentException("La solicitud de crédito especificada no existe.", nameof(command));
+                var customer = GetRequiredCustomer(req.CustomerId);
+                var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id);
+                if (line != null)
+                    ApplyDueScheduledIncreaseInternal(line, businessToday, nowUtc);
 
-                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                    eventType: "LimitIncreaseScheduled",
-                    actorGuid: ownerGuid,
-                    actorName: ownerName,
-                    actorRole: ownerRole,
-                    customerId: customer.Id,
-                    creditLineId: line.Id,
-                    requestId: req.Id,
-                    previousValueJson: SerializeJson(new { ApprovedLimit = prevLimit }),
-                    newValueJson: SerializeJson(new
-                    {
-                        ScheduledLimit = line.ScheduledLimit,
-                        EffectiveDate = effectiveDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
-                    }),
-                    currencyCode: line.CurrencyCode,
-                    notes: string.IsNullOrWhiteSpace(command.ReviewNotes)
-                        ? $"Aumento programado de {CurrencyFormatter.Format(prevLimit, line.CurrencyCode)} a {CurrencyFormatter.Format(line.ScheduledLimit!.Value, line.CurrencyCode)} vigente el {effectiveDate:dd/MM/yyyy}."
-                        : command.ReviewNotes,
-                    occurredAtUtc: nowUtc));
-            }
+                var prevLimit = line?.ApprovedLimit ?? 0m;
+                var prevStatus = line?.Status ?? CreditLineStatus.NotAuthorized;
 
-            return BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: false);
-        });
+                req.Approve(command.ApprovedLimit, ownerGuid, ownerName, command.ReviewNotes, nowUtc);
+
+                if (line == null)
+                {
+                    line = new CustomerCreditLine(customer.Id, req.CurrencyCode, nowUtc);
+                    line.ApproveInitial(req.ApprovedLimit!.Value, req.CurrencyCode, ownerGuid, ownerName, nowUtc);
+                    _customerCreditRepository.AddCreditLine(line);
+                    _customerCreditRepository.UpdateRequest(req);
+
+                    _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                        eventType: "RequestApproved",
+                        actorGuid: ownerGuid,
+                        actorName: ownerName,
+                        actorRole: ownerRole,
+                        customerId: customer.Id,
+                        creditLineId: line.Id,
+                        requestId: req.Id,
+                        previousValueJson: SerializeJson(new { Status = prevStatus.ToString(), ApprovedLimit = prevLimit }),
+                        newValueJson: SerializeJson(new { Status = line.Status.ToString(), line.ApprovedLimit }),
+                        currencyCode: line.CurrencyCode,
+                        notes: string.IsNullOrWhiteSpace(command.ReviewNotes)
+                            ? $"Línea autorizada inicialmente por {CurrencyFormatter.Format(line.ApprovedLimit, line.CurrencyCode)}."
+                            : command.ReviewNotes,
+                        occurredAtUtc: nowUtc));
+                }
+                else if (line.Status != CreditLineStatus.Active)
+                {
+                    line.ApproveInitial(req.ApprovedLimit!.Value, req.CurrencyCode, ownerGuid, ownerName, nowUtc);
+                    _customerCreditRepository.UpdateCreditLine(line);
+                    _customerCreditRepository.UpdateRequest(req);
+
+                    _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                        eventType: "RequestApproved",
+                        actorGuid: ownerGuid,
+                        actorName: ownerName,
+                        actorRole: ownerRole,
+                        customerId: customer.Id,
+                        creditLineId: line.Id,
+                        requestId: req.Id,
+                        previousValueJson: SerializeJson(new { Status = prevStatus.ToString(), ApprovedLimit = prevLimit }),
+                        newValueJson: SerializeJson(new { Status = line.Status.ToString(), line.ApprovedLimit }),
+                        currencyCode: line.CurrencyCode,
+                        notes: string.IsNullOrWhiteSpace(command.ReviewNotes)
+                            ? $"Línea autorizada por {CurrencyFormatter.Format(line.ApprovedLimit, line.CurrencyCode)}."
+                            : command.ReviewNotes,
+                        occurredAtUtc: nowUtc));
+                }
+                else
+                {
+                    // Limit increases on an active line take effect on the next business calendar day.
+                    var effectiveDate = businessToday.AddDays(1);
+                    line.ScheduleIncrease(req.ApprovedLimit!.Value, effectiveDate, ownerGuid, ownerName, nowUtc);
+                    _customerCreditRepository.UpdateCreditLine(line);
+                    _customerCreditRepository.UpdateRequest(req);
+
+                    _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                        eventType: "LimitIncreaseScheduled",
+                        actorGuid: ownerGuid,
+                        actorName: ownerName,
+                        actorRole: ownerRole,
+                        customerId: customer.Id,
+                        creditLineId: line.Id,
+                        requestId: req.Id,
+                        previousValueJson: SerializeJson(new { ApprovedLimit = prevLimit }),
+                        newValueJson: SerializeJson(new
+                        {
+                            ScheduledLimit = line.ScheduledLimit,
+                            EffectiveDate = effectiveDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                        }),
+                        currencyCode: line.CurrencyCode,
+                        notes: string.IsNullOrWhiteSpace(command.ReviewNotes)
+                            ? $"Aumento programado de {CurrencyFormatter.Format(prevLimit, line.CurrencyCode)} a {CurrencyFormatter.Format(line.ScheduledLimit!.Value, line.CurrencyCode)} vigente el {effectiveDate:dd/MM/yyyy}."
+                            : command.ReviewNotes,
+                        occurredAtUtc: nowUtc));
+                }
+
+                return BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: false);
+            },
+            extractEntityInfo: dto => ("CustomerCreditLine", dto.CreditLineId));
     }
 
     /// <inheritdoc />
@@ -360,50 +384,59 @@ public sealed class CustomerCreditManager : ICustomerCreditService
         ArgumentNullException.ThrowIfNull(command);
         EnsureOwnerOrAuditViolation("rechazar solicitudes de crédito", null, $"Intento sobre solicitud #{command.RequestId}");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureOwner(_authService, "rechazar solicitudes de crédito");
-            var nowUtc = _utcNow();
-            var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
-            var req = _customerCreditRepository.GetRequestById(command.RequestId)
-                ?? throw new ArgumentException("La solicitud de crédito especificada no existe.", nameof(command));
-            var customer = GetRequiredCustomer(req.CustomerId);
-
-            req.Reject(command.Reason, ownerGuid, ownerName, nowUtc);
-            _customerCreditRepository.UpdateRequest(req);
-
-            var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id);
-            if (req.RequestKind == CreditRequestKind.InitialAuthorization)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditRequestReject,
+            command.OperationId,
+            () => new
             {
-                if (line == null)
-                {
-                    line = new CustomerCreditLine(customer.Id, req.CurrencyCode, nowUtc);
-                    line.MarkRejected(ownerGuid, ownerName, nowUtc);
-                    _customerCreditRepository.AddCreditLine(line);
-                }
-                else if (line.Status != CreditLineStatus.Active)
-                {
-                    line.MarkRejected(ownerGuid, ownerName, nowUtc);
-                    _customerCreditRepository.UpdateCreditLine(line);
-                }
-            }
+                command.RequestId,
+                Reason = IdempotencyRequestHasher.PreservedTrim(command.Reason)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureOwner(_authService, "rechazar solicitudes de crédito"),
+            executeMutation: () =>
+            {
+                var nowUtc = _utcNow();
+                var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
+                var req = _customerCreditRepository.GetRequestById(command.RequestId)
+                    ?? throw new ArgumentException("La solicitud de crédito especificada no existe.", nameof(command));
+                var customer = GetRequiredCustomer(req.CustomerId);
 
-            _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                eventType: "RequestRejected",
-                actorGuid: ownerGuid,
-                actorName: ownerName,
-                actorRole: ownerRole,
-                customerId: customer.Id,
-                creditLineId: line?.Id,
-                requestId: req.Id,
-                previousValueJson: SerializeJson(new { RequestStatus = "Pending", req.RequestedLimit }),
-                newValueJson: SerializeJson(new { RequestStatus = "Rejected" }),
-                currencyCode: req.CurrencyCode,
-                notes: command.Reason.Trim(),
-                occurredAtUtc: nowUtc));
+                req.Reject(command.Reason, ownerGuid, ownerName, nowUtc);
+                _customerCreditRepository.UpdateRequest(req);
 
-            return ToRequestDto(req, customer);
-        });
+                var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id);
+                if (req.RequestKind == CreditRequestKind.InitialAuthorization)
+                {
+                    if (line == null)
+                    {
+                        line = new CustomerCreditLine(customer.Id, req.CurrencyCode, nowUtc);
+                        line.MarkRejected(ownerGuid, ownerName, nowUtc);
+                        _customerCreditRepository.AddCreditLine(line);
+                    }
+                    else if (line.Status != CreditLineStatus.Active)
+                    {
+                        line.MarkRejected(ownerGuid, ownerName, nowUtc);
+                        _customerCreditRepository.UpdateCreditLine(line);
+                    }
+                }
+
+                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                    eventType: "RequestRejected",
+                    actorGuid: ownerGuid,
+                    actorName: ownerName,
+                    actorRole: ownerRole,
+                    customerId: customer.Id,
+                    creditLineId: line?.Id,
+                    requestId: req.Id,
+                    previousValueJson: SerializeJson(new { RequestStatus = "Pending", req.RequestedLimit }),
+                    newValueJson: SerializeJson(new { RequestStatus = "Rejected" }),
+                    currencyCode: req.CurrencyCode,
+                    notes: command.Reason.Trim(),
+                    occurredAtUtc: nowUtc));
+
+                return ToRequestDto(req, customer);
+            },
+            extractEntityInfo: dto => ("CreditAuthorizationRequest", dto.Id));
     }
 
     /// <inheritdoc />
@@ -415,101 +448,111 @@ public sealed class CustomerCreditManager : ICustomerCreditService
         if (command.NewLimit < 0m)
             throw new ArgumentOutOfRangeException(nameof(command), "El cupo no puede ser negativo.");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureOwner(_authService, "modificar cupos de crédito");
-            var nowUtc = _utcNow();
-            var settings = GetCurrentSettings();
-            var currency = CurrencyFormatter.NormalizeCurrencyCode(settings.CurrencyCode);
-            var businessToday = CreditPricingCalculator.ResolveBusinessDate(settings.BusinessTimeZoneId, nowUtc);
-            var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
-            var customer = GetRequiredCustomer(command.CustomerId);
-
-            var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id);
-            if (line != null)
-                ApplyDueScheduledIncreaseInternal(line, businessToday, nowUtc);
-
-            if (line == null || line.Status is CreditLineStatus.NotAuthorized or CreditLineStatus.Rejected)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditLimitSet,
+            command.OperationId,
+            () => new
             {
-                if (command.NewLimit <= 0m)
-                    throw new ArgumentOutOfRangeException(nameof(command), "El cupo inicial autorizado debe ser mayor a cero.");
+                command.CustomerId,
+                NewLimit = IdempotencyRequestHasher.ExactDecimal(command.NewLimit),
+                Notes = IdempotencyRequestHasher.PreservedTrim(command.Notes)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureOwner(_authService, "modificar cupos de crédito"),
+            executeMutation: () =>
+            {
+                var nowUtc = _utcNow();
+                var settings = GetCurrentSettings();
+                var currency = CurrencyFormatter.NormalizeCurrencyCode(settings.CurrencyCode);
+                var businessToday = CreditPricingCalculator.ResolveBusinessDate(settings.BusinessTimeZoneId, nowUtc);
+                var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
+                var customer = GetRequiredCustomer(command.CustomerId);
 
-                var isNew = line == null;
-                line ??= new CustomerCreditLine(customer.Id, currency, nowUtc);
-                line.ApproveInitial(command.NewLimit, currency, ownerGuid, ownerName, nowUtc);
-                if (isNew)
-                    _customerCreditRepository.AddCreditLine(line);
-                else
+                var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id);
+                if (line != null)
+                    ApplyDueScheduledIncreaseInternal(line, businessToday, nowUtc);
+
+                if (line == null || line.Status is CreditLineStatus.NotAuthorized or CreditLineStatus.Rejected)
+                {
+                    if (command.NewLimit <= 0m)
+                        throw new ArgumentOutOfRangeException(nameof(command), "El cupo inicial autorizado debe ser mayor a cero.");
+
+                    var isNew = line == null;
+                    line ??= new CustomerCreditLine(customer.Id, currency, nowUtc);
+                    line.ApproveInitial(command.NewLimit, currency, ownerGuid, ownerName, nowUtc);
+                    if (isNew)
+                        _customerCreditRepository.AddCreditLine(line);
+                    else
+                        _customerCreditRepository.UpdateCreditLine(line);
+
+                    ResolveMatchingPendingRequestOnDirectOwnerAction(customer.Id, line.ApprovedLimit, ownerGuid, ownerName, command.Notes, nowUtc);
+
+                    _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                        eventType: "LineAuthorized",
+                        actorGuid: ownerGuid,
+                        actorName: ownerName,
+                        actorRole: ownerRole,
+                        customerId: customer.Id,
+                        creditLineId: line.Id,
+                        previousValueJson: SerializeJson(new { ApprovedLimit = 0m }),
+                        newValueJson: SerializeJson(new { Status = line.Status.ToString(), line.ApprovedLimit }),
+                        currencyCode: line.CurrencyCode,
+                        notes: string.IsNullOrWhiteSpace(command.Notes)
+                            ? $"Autorización directa del propietario por {CurrencyFormatter.Format(line.ApprovedLimit, line.CurrencyCode)}."
+                            : command.Notes.Trim(),
+                        occurredAtUtc: nowUtc));
+                }
+                else if (command.NewLimit > line.ApprovedLimit)
+                {
+                    var prevLimit = line.ApprovedLimit;
+                    var effectiveDate = businessToday.AddDays(1);
+                    line.ScheduleIncrease(command.NewLimit, effectiveDate, ownerGuid, ownerName, nowUtc);
                     _customerCreditRepository.UpdateCreditLine(line);
 
-                ResolveMatchingPendingRequestOnDirectOwnerAction(customer.Id, line.ApprovedLimit, ownerGuid, ownerName, command.Notes, nowUtc);
+                    ResolveMatchingPendingRequestOnDirectOwnerAction(customer.Id, line.ScheduledLimit!.Value, ownerGuid, ownerName, command.Notes, nowUtc);
 
-                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                    eventType: "LineAuthorized",
-                    actorGuid: ownerGuid,
-                    actorName: ownerName,
-                    actorRole: ownerRole,
-                    customerId: customer.Id,
-                    creditLineId: line.Id,
-                    previousValueJson: SerializeJson(new { ApprovedLimit = 0m }),
-                    newValueJson: SerializeJson(new { Status = line.Status.ToString(), line.ApprovedLimit }),
-                    currencyCode: line.CurrencyCode,
-                    notes: string.IsNullOrWhiteSpace(command.Notes)
-                        ? $"Autorización directa del propietario por {CurrencyFormatter.Format(line.ApprovedLimit, line.CurrencyCode)}."
-                        : command.Notes.Trim(),
-                    occurredAtUtc: nowUtc));
-            }
-            else if (command.NewLimit > line.ApprovedLimit)
-            {
-                var prevLimit = line.ApprovedLimit;
-                var effectiveDate = businessToday.AddDays(1);
-                line.ScheduleIncrease(command.NewLimit, effectiveDate, ownerGuid, ownerName, nowUtc);
-                _customerCreditRepository.UpdateCreditLine(line);
+                    _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                        eventType: "LimitIncreaseScheduled",
+                        actorGuid: ownerGuid,
+                        actorName: ownerName,
+                        actorRole: ownerRole,
+                        customerId: customer.Id,
+                        creditLineId: line.Id,
+                        previousValueJson: SerializeJson(new { ApprovedLimit = prevLimit }),
+                        newValueJson: SerializeJson(new
+                        {
+                            ScheduledLimit = line.ScheduledLimit,
+                            EffectiveDate = effectiveDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                        }),
+                        currencyCode: line.CurrencyCode,
+                        notes: string.IsNullOrWhiteSpace(command.Notes)
+                            ? $"Aumento programado a {CurrencyFormatter.Format(line.ScheduledLimit!.Value, line.CurrencyCode)} vigente el {effectiveDate:dd/MM/yyyy}."
+                            : command.Notes.Trim(),
+                        occurredAtUtc: nowUtc));
+                }
+                else if (command.NewLimit < line.ApprovedLimit)
+                {
+                    var previous = line.ReduceLimitImmediate(command.NewLimit, ownerGuid, ownerName, nowUtc);
+                    _customerCreditRepository.UpdateCreditLine(line);
 
-                ResolveMatchingPendingRequestOnDirectOwnerAction(customer.Id, line.ScheduledLimit!.Value, ownerGuid, ownerName, command.Notes, nowUtc);
+                    _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                        eventType: "LimitReduced",
+                        actorGuid: ownerGuid,
+                        actorName: ownerName,
+                        actorRole: ownerRole,
+                        customerId: customer.Id,
+                        creditLineId: line.Id,
+                        previousValueJson: SerializeJson(new { ApprovedLimit = previous }),
+                        newValueJson: SerializeJson(new { ApprovedLimit = line.ApprovedLimit }),
+                        currencyCode: line.CurrencyCode,
+                        notes: string.IsNullOrWhiteSpace(command.Notes)
+                            ? $"Reducción inmediata de cupo de {CurrencyFormatter.Format(previous, line.CurrencyCode)} a {CurrencyFormatter.Format(line.ApprovedLimit, line.CurrencyCode)}."
+                            : command.Notes.Trim(),
+                        occurredAtUtc: nowUtc));
+                }
 
-                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                    eventType: "LimitIncreaseScheduled",
-                    actorGuid: ownerGuid,
-                    actorName: ownerName,
-                    actorRole: ownerRole,
-                    customerId: customer.Id,
-                    creditLineId: line.Id,
-                    previousValueJson: SerializeJson(new { ApprovedLimit = prevLimit }),
-                    newValueJson: SerializeJson(new
-                    {
-                        ScheduledLimit = line.ScheduledLimit,
-                        EffectiveDate = effectiveDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
-                    }),
-                    currencyCode: line.CurrencyCode,
-                    notes: string.IsNullOrWhiteSpace(command.Notes)
-                        ? $"Aumento programado a {CurrencyFormatter.Format(line.ScheduledLimit!.Value, line.CurrencyCode)} vigente el {effectiveDate:dd/MM/yyyy}."
-                        : command.Notes.Trim(),
-                    occurredAtUtc: nowUtc));
-            }
-            else if (command.NewLimit < line.ApprovedLimit)
-            {
-                var previous = line.ReduceLimitImmediate(command.NewLimit, ownerGuid, ownerName, nowUtc);
-                _customerCreditRepository.UpdateCreditLine(line);
-
-                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                    eventType: "LimitReduced",
-                    actorGuid: ownerGuid,
-                    actorName: ownerName,
-                    actorRole: ownerRole,
-                    customerId: customer.Id,
-                    creditLineId: line.Id,
-                    previousValueJson: SerializeJson(new { ApprovedLimit = previous }),
-                    newValueJson: SerializeJson(new { ApprovedLimit = line.ApprovedLimit }),
-                    currencyCode: line.CurrencyCode,
-                    notes: string.IsNullOrWhiteSpace(command.Notes)
-                        ? $"Reducción inmediata de cupo de {CurrencyFormatter.Format(previous, line.CurrencyCode)} a {CurrencyFormatter.Format(line.ApprovedLimit, line.CurrencyCode)}."
-                        : command.Notes.Trim(),
-                    occurredAtUtc: nowUtc));
-            }
-
-            return BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: false);
-        });
+                return BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: false);
+            },
+            extractEntityInfo: dto => ("CustomerCreditLine", dto.CreditLineId));
     }
 
     /// <inheritdoc />
@@ -518,34 +561,43 @@ public sealed class CustomerCreditManager : ICustomerCreditService
         ArgumentNullException.ThrowIfNull(command);
         EnsureOwnerOrAuditViolation("suspender líneas de crédito", command.CustomerId, command.Reason);
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureOwner(_authService, "suspender líneas de crédito");
-            var nowUtc = _utcNow();
-            var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
-            var customer = GetRequiredCustomer(command.CustomerId);
-            var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id)
-                ?? throw new InvalidOperationException("El cliente no cuenta con una línea de crédito registrada.");
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditLineSuspend,
+            command.OperationId,
+            () => new
+            {
+                command.CustomerId,
+                Reason = IdempotencyRequestHasher.PreservedTrim(command.Reason)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureOwner(_authService, "suspender líneas de crédito"),
+            executeMutation: () =>
+            {
+                var nowUtc = _utcNow();
+                var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
+                var customer = GetRequiredCustomer(command.CustomerId);
+                var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id)
+                    ?? throw new InvalidOperationException("El cliente no cuenta con una línea de crédito registrada.");
 
-            var prevJson = SerializeJson(new { Status = line.Status.ToString(), line.ApprovedLimit, line.ScheduledLimit });
-            line.Suspend(command.Reason, ownerGuid, ownerName, nowUtc);
-            _customerCreditRepository.UpdateCreditLine(line);
+                var prevJson = SerializeJson(new { Status = line.Status.ToString(), line.ApprovedLimit, line.ScheduledLimit });
+                line.Suspend(command.Reason, ownerGuid, ownerName, nowUtc);
+                _customerCreditRepository.UpdateCreditLine(line);
 
-            _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                eventType: "LineSuspended",
-                actorGuid: ownerGuid,
-                actorName: ownerName,
-                actorRole: ownerRole,
-                customerId: customer.Id,
-                creditLineId: line.Id,
-                previousValueJson: prevJson,
-                newValueJson: SerializeJson(new { Status = line.Status.ToString(), line.SuspensionReason }),
-                currencyCode: line.CurrencyCode,
-                notes: command.Reason.Trim(),
-                occurredAtUtc: nowUtc));
+                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                    eventType: "LineSuspended",
+                    actorGuid: ownerGuid,
+                    actorName: ownerName,
+                    actorRole: ownerRole,
+                    customerId: customer.Id,
+                    creditLineId: line.Id,
+                    previousValueJson: prevJson,
+                    newValueJson: SerializeJson(new { Status = line.Status.ToString(), line.SuspensionReason }),
+                    currencyCode: line.CurrencyCode,
+                    notes: command.Reason.Trim(),
+                    occurredAtUtc: nowUtc));
 
-            return BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: false);
-        });
+                return BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: false);
+            },
+            extractEntityInfo: dto => ("CustomerCreditLine", dto.CreditLineId));
     }
 
     /// <inheritdoc />
@@ -554,33 +606,42 @@ public sealed class CustomerCreditManager : ICustomerCreditService
         ArgumentNullException.ThrowIfNull(command);
         EnsureOwnerOrAuditViolation("reactivar líneas de crédito", command.CustomerId, command.Notes);
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureOwner(_authService, "reactivar líneas de crédito");
-            var nowUtc = _utcNow();
-            var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
-            var customer = GetRequiredCustomer(command.CustomerId);
-            var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id)
-                ?? throw new InvalidOperationException("El cliente no cuenta con una línea de crédito registrada.");
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditLineReactivate,
+            command.OperationId,
+            () => new
+            {
+                command.CustomerId,
+                Notes = IdempotencyRequestHasher.PreservedTrim(command.Notes)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureOwner(_authService, "reactivar líneas de crédito"),
+            executeMutation: () =>
+            {
+                var nowUtc = _utcNow();
+                var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
+                var customer = GetRequiredCustomer(command.CustomerId);
+                var line = _customerCreditRepository.GetCreditLineByCustomerId(customer.Id)
+                    ?? throw new InvalidOperationException("El cliente no cuenta con una línea de crédito registrada.");
 
-            line.Reactivate(ownerGuid, ownerName, nowUtc);
-            _customerCreditRepository.UpdateCreditLine(line);
+                line.Reactivate(ownerGuid, ownerName, nowUtc);
+                _customerCreditRepository.UpdateCreditLine(line);
 
-            _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                eventType: "LineReactivated",
-                actorGuid: ownerGuid,
-                actorName: ownerName,
-                actorRole: ownerRole,
-                customerId: customer.Id,
-                creditLineId: line.Id,
-                previousValueJson: SerializeJson(new { Status = "Suspended" }),
-                newValueJson: SerializeJson(new { Status = "Active", line.ApprovedLimit }),
-                currencyCode: line.CurrencyCode,
-                notes: string.IsNullOrWhiteSpace(command.Notes) ? "Línea de crédito reactivada por el propietario." : command.Notes.Trim(),
-                occurredAtUtc: nowUtc));
+                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                    eventType: "LineReactivated",
+                    actorGuid: ownerGuid,
+                    actorName: ownerName,
+                    actorRole: ownerRole,
+                    customerId: customer.Id,
+                    creditLineId: line.Id,
+                    previousValueJson: SerializeJson(new { Status = "Suspended" }),
+                    newValueJson: SerializeJson(new { Status = "Active", line.ApprovedLimit }),
+                    currencyCode: line.CurrencyCode,
+                    notes: string.IsNullOrWhiteSpace(command.Notes) ? "Línea de crédito reactivada por el propietario." : command.Notes.Trim(),
+                    occurredAtUtc: nowUtc));
 
-            return BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: false);
-        });
+                return BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: false);
+            },
+            extractEntityInfo: dto => ("CustomerCreditLine", dto.CreditLineId));
     }
 
     /// <inheritdoc />
@@ -610,6 +671,16 @@ public sealed class CustomerCreditManager : ICustomerCreditService
             var nowUtc = _utcNow();
             var (ownerGuid, ownerName, ownerRole) = ResolveCurrentOwner();
             var settings = _settingsRepository.Get();
+            if (command.ExpectedSettingsVersion.HasValue && settings.Version != command.ExpectedSettingsVersion.Value)
+            {
+                throw new ConcurrencyConflictException(
+                    "La configuración de financiación fue modificada por otra operación simultánea. Recargue los ajustes e intente nuevamente.",
+                    entityType: "Settings",
+                    entityId: "1",
+                    expectedVersion: command.ExpectedSettingsVersion.Value,
+                    currentVersion: settings.Version);
+            }
+
             var prevJson = SerializeJson(new
             {
                 settings.StoreCreditMonthlyFinancingRatePercent,
@@ -701,7 +772,8 @@ public sealed class CustomerCreditManager : ICustomerCreditService
             FirstDueDate: schedule.Count > 0 ? schedule[0].DueDate : null,
             FinalDueDate: schedule.Count > 0 ? schedule[^1].DueDate : null,
             MinimumSubtotalRequired: minSubtotal,
-            InstallmentSchedule: schedule);
+            InstallmentSchedule: schedule,
+            SettingsVersion: settings.Version);
     }
 
     /// <inheritdoc />
@@ -716,172 +788,326 @@ public sealed class CustomerCreditManager : ICustomerCreditService
 
         try
         {
-            return ExecuteInTransaction(() =>
-            {
-                var nowUtc = _utcNow();
-                var operationNow = nowUtc.ToLocalTime();
-                var settings = GetCurrentSettings();
-                var businessToday = CreditPricingCalculator.ResolveBusinessDate(settings.BusinessTimeZoneId, nowUtc);
-                var scheduledDueDate = InstallmentScheduleCatalog.CalculateDueDate(
-                    businessToday,
+            return _idempotency.Execute(
+                IdempotencyOperationTypes.CreditAuthorizedSale,
+                request.OperationId,
+                () => new
+                {
+                    request.CustomerId,
                     request.InstallmentCount,
-                    request.InstallmentFrequency);
-                var currency = CurrencyFormatter.NormalizeCurrencyCode(settings.CurrencyCode);
-                var (actorGuid, actorName, actorRole) = ResolveCurrentActor();
-                EnsureActiveSessionActorInDb(actorGuid);
-
-                var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
-                    ? string.Empty
-                    : request.OperationId.Trim();
-                if (!string.IsNullOrEmpty(explicitOperationId)
-                    && _storeCreditRepository.GetAccountByOperationId(explicitOperationId) != null)
+                    InstallmentFrequency = (int)request.InstallmentFrequency,
+                    Notes = IdempotencyRequestHasher.PreservedTrim(request.Notes),
+                    ExpectedMonthlyFinancingRatePercent = IdempotencyRequestHasher.ExactDecimal(request.ExpectedMonthlyFinancingRatePercent),
+                    ExpectedCurrencyCode = IdempotencyRequestHasher.PreservedUpperTrim(request.ExpectedCurrencyCode),
+                    request.ExpectedSettingsVersion,
+                    // Hash individual line items before any aggregation so incompatible preconditions never collide.
+                    Items = request.Items is null
+                        ? null
+                        : request.Items
+                            .OrderBy(i => i.ProductId)
+                            .ThenBy(i => i.ExpectedProductVersion ?? -1)
+                            .ThenBy(i => i.ExpectedUnitSalePrice ?? -1m)
+                            .ThenBy(i => i.Quantity)
+                            .Select(i => new
+                            {
+                                i.ProductId,
+                                i.Quantity,
+                                ExpectedUnitSalePrice = IdempotencyRequestHasher.ExactDecimal(i.ExpectedUnitSalePrice),
+                                i.ExpectedProductVersion
+                            })
+                            .ToArray()
+                },
+                authorizeInTransaction: () =>
                 {
-                    throw new InvalidOperationException("Esta venta a crédito ya fue registrada anteriormente (operación duplicada).");
-                }
-
-                var customer = GetRequiredCustomer(request.CustomerId);
-                var profile = BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: true);
-
-                var (lines, subtotal, stockError) = ResolveCatalogLines(request.Items, currency);
-                var calc = CreditPricingCalculator.Calculate(
-                    subtotal,
-                    settings.StoreCreditMonthlyFinancingRatePercent,
-                    request.InstallmentCount,
-                    request.InstallmentFrequency,
-                    currency);
-
-                var blockReason = EvaluateSaleEligibility(settings, profile, lines.Count, subtotal, calc.TotalFinanced, stockError, currency);
-                if (!string.IsNullOrEmpty(blockReason))
+                    RolePermissions.EnsureAuthenticated(_authService, "registrar una venta a crédito");
+                    var (actorGuid, _, _) = ResolveCurrentActor();
+                    EnsureActiveSessionActorInDb(actorGuid);
+                },
+                checkLegacyDuplicateBeforeMutation: key =>
                 {
-                    if (profile.IsDelinquent)
-                        auditBlockEventType = "DelinquencyBlocked";
-                    else if (profile.HasActiveLine && calc.TotalFinanced > profile.AvailableCredit)
-                        auditBlockEventType = "LimitExceededBlocked";
-                    auditBlockNotes = blockReason;
-                    throw new InvalidOperationException(blockReason);
-                }
-
-                var resolvedOpId = !string.IsNullOrEmpty(explicitOperationId)
-                    ? explicitOperationId
-                    : $"OP-CSALE-{Guid.NewGuid():N}";
-
-                var productSummary = string.Join(", ", lines.Select(l => $"{l.Quantity} x {l.ProductName}"));
-                var account = new StoreCreditAccount(
-                    customerName: customer.FullName,
-                    originalAmount: calc.TotalFinanced,
-                    productSummary: productSummary,
-                    movementId: null,
-                    dispatchId: null,
-                    customerDocument: customer.CanonicalDocument,
-                    customerPhone: customer.Phone,
-                    dueDate: scheduledDueDate,
-                    notes: request.Notes,
-                    createdByGuid: actorGuid,
-                    createdByName: actorName,
-                    createdAt: operationNow,
-                    currencyCode: currency,
-                    installmentCount: request.InstallmentCount,
-                    installmentFrequency: request.InstallmentFrequency,
-                    customerId: customer.Id,
-                    subtotalAmount: calc.Subtotal,
-                    financingPercent: calc.AppliedFinancingPercent,
-                    financingAmount: calc.FinancingAmount,
-                    isLegacyManual: false,
-                    operationId: resolvedOpId);
-
-                _storeCreditRepository.AddAccount(account);
-
-                var folio = $"#CR-{account.Id:0000}";
-                var movementNotes = string.IsNullOrWhiteSpace(account.Notes)
-                    ? $"Venta a crédito autorizado {folio} · {customer.FullName}"
-                    : $"Venta a crédito autorizado {folio} · {customer.FullName} · {account.Notes}";
-
-                var saleItems = new List<StoreCreditSaleItem>(lines.Count);
-                foreach (var line in lines)
-                {
-                    var exitMovement = new StockMovement(
-                        productId: line.ProductId,
-                        quantity: line.Quantity,
-                        movementType: MovementType.Exit,
-                        notes: movementNotes,
-                        date: operationNow,
-                        performedByGuid: actorGuid,
-                        performedByName: actorName,
-                        paymentMethod: PaymentMethodType.StoreCredit,
-                        paymentReference: folio,
-                        customerName: customer.FullName,
-                        unitPrice: line.UnitSalePrice,
-                        netAmount: line.LineSubtotal,
-                        currencyCode: currency,
-                        productSku: line.ProductSku,
-                        originType: MovementOriginType.Standard);
-
-                    _movementRepository.Add(exitMovement);
-                    _storeCreditRepository.AddStockMovementLink(account.Id, exitMovement.Id, line.ProductId, line.Quantity);
-
-                    saleItems.Add(new StoreCreditSaleItem(
-                        storeCreditAccountId: account.Id,
-                        productId: line.ProductId,
-                        productSku: line.ProductSku,
-                        productName: line.ProductName,
-                        isCombo: line.IsCombo,
-                        quantity: line.Quantity,
-                        unitSalePrice: line.UnitSalePrice,
-                        lineSubtotal: line.LineSubtotal,
-                        exitMovementId: exitMovement.Id));
-                }
-
-                _customerCreditRepository.AddSaleItems(saleItems);
-
-                _storeCreditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                    transactionId: resolvedOpId,
-                    storeCreditAccountId: account.Id,
-                    paymentId: null,
-                    eventType: "Creation",
-                    occurredAt: operationNow,
-                    actorGuid: actorGuid,
-                    actorName: actorName,
-                    previousBalance: 0m,
-                    newBalance: account.RemainingBalance,
-                    amount: account.OriginalAmount,
-                    paymentMethod: PaymentMethodType.StoreCredit,
-                    previousStatus: StoreCreditStatus.Open,
-                    newStatus: account.Status,
-                    receiptReference: folio,
-                    notes: $"Subtotal {CurrencyFormatter.Format(calc.Subtotal, currency)} + Financiación {calc.AppliedFinancingPercent:0.##}% ({CurrencyFormatter.Format(calc.FinancingAmount, currency)}) = {CurrencyFormatter.Format(calc.TotalFinanced, currency)}",
-                    currencyCode: currency));
-
-                _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
-                    eventType: "CreditSaleAuthorized",
-                    actorGuid: actorGuid,
-                    actorName: actorName,
-                    actorRole: actorRole,
-                    customerId: customer.Id,
-                    creditLineId: profile.CreditLineId,
-                    storeCreditAccountId: account.Id,
-                    previousValueJson: SerializeJson(new { profile.UsedCredit, profile.AvailableCredit }),
-                    newValueJson: SerializeJson(new
+                    if (_storeCreditRepository.GetAccountByOperationId(key) != null
+                        || _storeCreditRepository.GetAuditEntryByTransactionId(key) != null)
                     {
-                        Folio = folio,
-                        calc.Subtotal,
-                        calc.AppliedFinancingPercent,
-                        calc.FinancingAmount,
-                        calc.TotalFinanced,
-                        NewUsedCredit = profile.UsedCredit + calc.TotalFinanced,
-                        NewAvailableCredit = Math.Max(0m, profile.AvailableCredit - calc.TotalFinanced)
-                    }),
-                    currencyCode: currency,
-                    notes: $"Venta a crédito {folio} por {CurrencyFormatter.Format(calc.TotalFinanced, currency)} ({lines.Count} ítem(s)).",
-                    occurredAtUtc: nowUtc));
+                        throw new IdempotencyConflictException(
+                            "Esta venta a crédito ya fue registrada antes de SQLite v30 sin snapshot recuperable.",
+                            IdempotencyOperationTypes.CreditAuthorizedSale,
+                            key,
+                            IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                    }
+                },
+                executeMutation: () =>
+                {
+                    var nowUtc = _utcNow();
+                    var operationNow = nowUtc.ToLocalTime();
+                    var settings = GetCurrentSettings();
+                    var businessToday = CreditPricingCalculator.ResolveBusinessDate(settings.BusinessTimeZoneId, nowUtc);
+                    var scheduledDueDate = InstallmentScheduleCatalog.CalculateDueDate(
+                        businessToday,
+                        request.InstallmentCount,
+                        request.InstallmentFrequency);
+                    var currency = CurrencyFormatter.NormalizeCurrencyCode(settings.CurrencyCode);
+                    var (actorGuid, actorName, actorRole) = ResolveCurrentActor();
 
-                return MapAccountToDto(account, businessToday, settings.StoreCreditDelinquencyGraceDays);
-            });
+                    var explicitOperationId = IdempotencyCoordinator.NormalizeKey(request.OperationId) ?? string.Empty;
+                    if (!string.IsNullOrEmpty(explicitOperationId)
+                        && _storeCreditRepository.GetAccountByOperationId(explicitOperationId) != null)
+                    {
+                        throw new IdempotencyConflictException(
+                            "Esta venta a crédito ya fue registrada anteriormente (operación duplicada).",
+                            IdempotencyOperationTypes.CreditAuthorizedSale,
+                            explicitOperationId,
+                            IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                    }
+
+                    ValidateAuthorizedSaleCommercialPreconditions(request, settings, currency);
+
+                    var customer = GetRequiredCustomer(request.CustomerId);
+                    var profile = BuildCustomerProfileInternal(customer, persistDueScheduledIncrease: true);
+
+                    var (lines, subtotal, stockError) = ResolveCatalogLines(request.Items, currency);
+                    var calc = CreditPricingCalculator.Calculate(
+                        subtotal,
+                        settings.StoreCreditMonthlyFinancingRatePercent,
+                        request.InstallmentCount,
+                        request.InstallmentFrequency,
+                        currency);
+
+                    var blockReason = EvaluateSaleEligibility(settings, profile, lines.Count, subtotal, calc.TotalFinanced, stockError, currency);
+                    if (!string.IsNullOrEmpty(blockReason))
+                    {
+                        if (profile.IsDelinquent)
+                            auditBlockEventType = "DelinquencyBlocked";
+                        else if (profile.HasActiveLine && calc.TotalFinanced > profile.AvailableCredit)
+                            auditBlockEventType = "LimitExceededBlocked";
+                        auditBlockNotes = blockReason;
+                        throw new InvalidOperationException(blockReason);
+                    }
+
+                    var resolvedOpId = !string.IsNullOrEmpty(explicitOperationId)
+                        ? explicitOperationId
+                        : $"OP-CSALE-{Guid.NewGuid():N}";
+
+                    var productSummary = string.Join(", ", lines.Select(l => $"{l.Quantity} x {l.ProductName}"));
+                    var account = new StoreCreditAccount(
+                        customerName: customer.FullName,
+                        originalAmount: calc.TotalFinanced,
+                        productSummary: productSummary,
+                        movementId: null,
+                        dispatchId: null,
+                        customerDocument: customer.CanonicalDocument,
+                        customerPhone: customer.Phone,
+                        dueDate: scheduledDueDate,
+                        notes: request.Notes,
+                        createdByGuid: actorGuid,
+                        createdByName: actorName,
+                        createdAt: operationNow,
+                        currencyCode: currency,
+                        installmentCount: request.InstallmentCount,
+                        installmentFrequency: request.InstallmentFrequency,
+                        customerId: customer.Id,
+                        subtotalAmount: calc.Subtotal,
+                        financingPercent: calc.AppliedFinancingPercent,
+                        financingAmount: calc.FinancingAmount,
+                        isLegacyManual: false,
+                        operationId: resolvedOpId);
+
+                    _storeCreditRepository.AddAccount(account);
+
+                    var folio = $"#CR-{account.Id:0000}";
+                    var movementNotes = string.IsNullOrWhiteSpace(account.Notes)
+                        ? $"Venta a crédito autorizado {folio} · {customer.FullName}"
+                        : $"Venta a crédito autorizado {folio} · {customer.FullName} · {account.Notes}";
+
+                    var saleItems = new List<StoreCreditSaleItem>(lines.Count);
+                    foreach (var line in lines)
+                    {
+                        var exitMovement = new StockMovement(
+                            productId: line.ProductId,
+                            quantity: line.Quantity,
+                            movementType: MovementType.Exit,
+                            notes: movementNotes,
+                            date: operationNow,
+                            performedByGuid: actorGuid,
+                            performedByName: actorName,
+                            paymentMethod: PaymentMethodType.StoreCredit,
+                            paymentReference: folio,
+                            customerName: customer.FullName,
+                            unitPrice: line.UnitSalePrice,
+                            netAmount: line.LineSubtotal,
+                            currencyCode: currency,
+                            productSku: line.ProductSku,
+                            originType: MovementOriginType.Standard);
+
+                        _movementRepository.Add(exitMovement);
+                        _storeCreditRepository.AddStockMovementLink(account.Id, exitMovement.Id, line.ProductId, line.Quantity);
+
+                        saleItems.Add(new StoreCreditSaleItem(
+                            storeCreditAccountId: account.Id,
+                            productId: line.ProductId,
+                            productSku: line.ProductSku,
+                            productName: line.ProductName,
+                            isCombo: line.IsCombo,
+                            quantity: line.Quantity,
+                            unitSalePrice: line.UnitSalePrice,
+                            lineSubtotal: line.LineSubtotal,
+                            exitMovementId: exitMovement.Id));
+                    }
+
+                    _customerCreditRepository.AddSaleItems(saleItems);
+
+                    _storeCreditRepository.AddAuditEntry(new StoreCreditAuditEntry(
+                        transactionId: resolvedOpId,
+                        storeCreditAccountId: account.Id,
+                        paymentId: null,
+                        eventType: "Creation",
+                        occurredAt: operationNow,
+                        actorGuid: actorGuid,
+                        actorName: actorName,
+                        previousBalance: 0m,
+                        newBalance: account.RemainingBalance,
+                        amount: account.OriginalAmount,
+                        paymentMethod: PaymentMethodType.StoreCredit,
+                        previousStatus: StoreCreditStatus.Open,
+                        newStatus: account.Status,
+                        receiptReference: folio,
+                        notes: $"Subtotal {CurrencyFormatter.Format(calc.Subtotal, currency)} + Financiación {calc.AppliedFinancingPercent:0.##}% ({CurrencyFormatter.Format(calc.FinancingAmount, currency)}) = {CurrencyFormatter.Format(calc.TotalFinanced, currency)}",
+                        currencyCode: currency));
+
+                    _customerCreditRepository.AddGovernanceAuditLog(new CreditGovernanceAuditLog(
+                        eventType: "CreditSaleAuthorized",
+                        actorGuid: actorGuid,
+                        actorName: actorName,
+                        actorRole: actorRole,
+                        customerId: customer.Id,
+                        creditLineId: profile.CreditLineId,
+                        storeCreditAccountId: account.Id,
+                        previousValueJson: SerializeJson(new { profile.UsedCredit, profile.AvailableCredit }),
+                        newValueJson: SerializeJson(new
+                        {
+                            Folio = folio,
+                            calc.Subtotal,
+                            calc.AppliedFinancingPercent,
+                            calc.FinancingAmount,
+                            calc.TotalFinanced,
+                            NewUsedCredit = profile.UsedCredit + calc.TotalFinanced,
+                            NewAvailableCredit = Math.Max(0m, profile.AvailableCredit - calc.TotalFinanced)
+                        }),
+                        currencyCode: currency,
+                        notes: $"Venta a crédito {folio} por {CurrencyFormatter.Format(calc.TotalFinanced, currency)} ({lines.Count} ítem(s)).",
+                        occurredAtUtc: nowUtc));
+
+                    return MapAccountToDto(account, businessToday, settings.StoreCreditDelinquencyGraceDays);
+                },
+                extractEntityInfo: dto => ("StoreCreditAccount", dto.Id));
         }
         catch (InvalidOperationException) when (auditBlockEventType != null)
         {
             TryRecordBlockedEventOutsideTransaction(auditBlockEventType, auditCustomerId, auditBlockNotes ?? string.Empty);
             throw;
         }
+    }
+
+    private void ValidateAuthorizedSaleCommercialPreconditions(
+        CreateAuthorizedCreditSaleRequest request,
+        AppSettings settings,
+        string activeCurrency)
+    {
+        if (!string.IsNullOrWhiteSpace(request.ExpectedCurrencyCode)
+            && !string.Equals(request.ExpectedCurrencyCode.Trim(), activeCurrency, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new StaleCommercialDataException(
+                $"La moneda activa de la tienda cambió ({request.ExpectedCurrencyCode.Trim().ToUpperInvariant()} a {activeCurrency}). Actualice la previsualización antes de confirmar.",
+                expectedCurrencyCode: request.ExpectedCurrencyCode.Trim().ToUpperInvariant(),
+                currentCurrencyCode: activeCurrency,
+                entityType: "Settings",
+                entityId: "1");
+        }
+
+        if (request.ExpectedSettingsVersion.HasValue && settings.Version != request.ExpectedSettingsVersion.Value)
+        {
+            throw new StaleCommercialDataException(
+                "La configuración comercial o de financiación cambió desde la última previsualización. Actualice los datos antes de confirmar.",
+                expectedFinancingRatePercent: request.ExpectedMonthlyFinancingRatePercent,
+                currentFinancingRatePercent: settings.StoreCreditMonthlyFinancingRatePercent,
+                entityType: "Settings",
+                entityId: "1",
+                expectedVersion: request.ExpectedSettingsVersion.Value,
+                currentVersion: settings.Version);
+        }
+
+        if (request.ExpectedMonthlyFinancingRatePercent.HasValue
+            && request.ExpectedMonthlyFinancingRatePercent.Value != settings.StoreCreditMonthlyFinancingRatePercent)
+        {
+            throw new StaleCommercialDataException(
+                $"La tasa mensual de financiación cambió ({request.ExpectedMonthlyFinancingRatePercent.Value:0.##}% a {settings.StoreCreditMonthlyFinancingRatePercent:0.##}%). Actualice la previsualización y confirme nuevamente.",
+                expectedFinancingRatePercent: request.ExpectedMonthlyFinancingRatePercent.Value,
+                currentFinancingRatePercent: settings.StoreCreditMonthlyFinancingRatePercent,
+                entityType: "Settings",
+                entityId: "1");
+        }
+
+        if (request.Items == null || request.Items.Count == 0)
+            return;
+
+        var comboIds = _marketComboRepository?.GetAllComboProductIds() ?? new HashSet<int>();
+        var staleItems = new List<StaleCommercialItemDetail>();
+
+        // Validate every requested line individually before grouping so conflicting preconditions are always rejected.
+        foreach (var item in request.Items)
+        {
+            if (item.ProductId <= 0 || (!item.ExpectedUnitSalePrice.HasValue && !item.ExpectedProductVersion.HasValue))
+                continue;
+
+            var product = _productRepository.GetById(item.ProductId);
+            if (product == null)
+            {
+                staleItems.Add(new StaleCommercialItemDetail(
+                    ProductId: item.ProductId,
+                    ProductName: $"Producto #{item.ProductId}",
+                    IsCombo: comboIds.Contains(item.ProductId),
+                    ExpectedUnitPrice: item.ExpectedUnitSalePrice,
+                    CurrentUnitPrice: null,
+                    ExpectedVersion: item.ExpectedProductVersion,
+                    CurrentVersion: null));
+                continue;
+            }
+
+            var isCombo = comboIds.Contains(product.Id);
+            var versionMismatch = item.ExpectedProductVersion.HasValue && product.Version != item.ExpectedProductVersion.Value;
+            var priceMismatch = false;
+            if (item.ExpectedUnitSalePrice.HasValue)
+            {
+                var normalizedExpected = PaymentMethodCatalog.NormalizeMonetaryAmount(item.ExpectedUnitSalePrice.Value, activeCurrency);
+                var normalizedCurrent = PaymentMethodCatalog.NormalizeMonetaryAmount(product.SalePrice, activeCurrency);
+                priceMismatch = normalizedExpected != normalizedCurrent;
+            }
+
+            if (versionMismatch || priceMismatch)
+            {
+                staleItems.Add(new StaleCommercialItemDetail(
+                    ProductId: product.Id,
+                    ProductName: product.Name,
+                    IsCombo: isCombo,
+                    ExpectedUnitPrice: item.ExpectedUnitSalePrice,
+                    CurrentUnitPrice: product.SalePrice,
+                    ExpectedVersion: item.ExpectedProductVersion,
+                    CurrentVersion: product.Version));
+            }
+        }
+
+        if (staleItems.Count == 0)
+            return;
+
+        var summary = string.Join(", ", staleItems.Select(s =>
+            s.CurrentUnitPrice.HasValue && s.ExpectedUnitPrice.HasValue && s.CurrentUnitPrice != s.ExpectedUnitPrice
+                ? $"{s.ProductName} ({CurrencyFormatter.Format(s.ExpectedUnitPrice.Value, activeCurrency)} a {CurrencyFormatter.Format(s.CurrentUnitPrice.Value, activeCurrency)})"
+                : s.ProductName));
+
+        throw new StaleCommercialDataException(
+            $"El catálogo cambió antes de confirmar la venta ({summary}). Actualice la previsualización y confirme nuevamente.",
+            changedItems: staleItems,
+            entityType: "CreditSale",
+            entityId: request.CustomerId.ToString(CultureInfo.InvariantCulture));
     }
 
     /// <inheritdoc />
@@ -1108,7 +1334,8 @@ public sealed class CustomerCreditManager : ICustomerCreditService
                 AvailableStock: availableStock,
                 UnitSalePrice: product.SalePrice,
                 LineSubtotal: lineSubtotal,
-                CurrencyCode: currency));
+                CurrencyCode: currency,
+                ProductVersion: product.Version));
         }
 
         return (result, subtotal, stockErrors.FirstOrDefault() ?? string.Empty);

@@ -23,7 +23,8 @@ public sealed record RegisterCashClosureRequest(
     DateTime PeriodEnd,
     decimal OpeningFloat,
     decimal CountedCash,
-    string Notes = "");
+    string Notes = "",
+    string? OperationId = null);
 
 /// <summary>
 /// Summary projection of either a live shift preview (<see cref="Id"/> = 0) or a persisted cash closure snapshot.

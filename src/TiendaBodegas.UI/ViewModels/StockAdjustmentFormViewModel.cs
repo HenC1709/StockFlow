@@ -13,6 +13,14 @@ namespace TiendaBodegas.UI.ViewModels;
 public partial class StockAdjustmentFormViewModel : ValidatableViewModel
 {
     private readonly IInventoryService _inventoryService;
+    private string _pendingOperationId = Guid.NewGuid().ToString("N");
+    private (int ProductId, int SignedDelta, string Notes, string OperationId)? _uncertainRequest;
+
+    /// <summary>Stable operation key preserved across retries for the current stock adjustment intent.</summary>
+    public string PendingOperationId => _pendingOperationId;
+
+    /// <summary>Indicates whether the last submission failed with an unknown outcome and retains its request payload.</summary>
+    public bool HasUncertainPendingOperation => _uncertainRequest.HasValue;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsReduction))]
@@ -93,8 +101,25 @@ public partial class StockAdjustmentFormViewModel : ValidatableViewModel
         _isAddition = startAsAddition;
     }
 
-    partial void OnQuantityTextChanged(string value) => ValidateQuantity();
-    partial void OnIsAdditionChanged(bool value) => ValidateQuantity();
+    partial void OnQuantityTextChanged(string value)
+    {
+        if (!_uncertainRequest.HasValue)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+        ValidateQuantity();
+    }
+
+    partial void OnIsAdditionChanged(bool value)
+    {
+        if (!_uncertainRequest.HasValue)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+        ValidateQuantity();
+    }
+
+    partial void OnNotesChanged(string value)
+    {
+        if (!_uncertainRequest.HasValue)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+    }
 
     /// <summary>Switches the adjustment direction to add stock.</summary>
     [RelayCommand]
@@ -111,19 +136,38 @@ public partial class StockAdjustmentFormViewModel : ValidatableViewModel
     public void Save()
     {
         FormError = string.Empty;
-        ValidateQuantity();
-        if (HasErrors || !TryParsePositiveInt(QuantityText, out var quantity))
-            return;
+        (int ProductId, int SignedDelta, string Notes, string OperationId) request;
+        if (_uncertainRequest.HasValue)
+        {
+            request = _uncertainRequest.Value;
+        }
+        else
+        {
+            ValidateQuantity();
+            if (HasErrors || !TryParsePositiveInt(QuantityText, out var quantity))
+                return;
+
+            var signedDelta = IsAddition ? quantity : -quantity;
+            request = (ProductId, signedDelta, Notes, _pendingOperationId);
+        }
 
         try
         {
-            var signedDelta = IsAddition ? quantity : -quantity;
-            AppliedModification = _inventoryService.AdjustStockQuick(ProductId, signedDelta, Notes);
+            AppliedModification = _inventoryService.AdjustStockQuick(request.ProductId, request.SignedDelta, request.Notes, request.OperationId);
+            _uncertainRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             RequestClose?.Invoke(true);
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _uncertainRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             FormError = ex.Message;
+        }
+        catch (Exception)
+        {
+            _uncertainRequest = request;
+            FormError = "No se pudo confirmar si el ajuste se registró. Reintente guardar para verificar o completar sin duplicar.";
         }
     }
 

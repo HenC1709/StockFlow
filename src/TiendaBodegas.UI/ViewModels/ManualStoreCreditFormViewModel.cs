@@ -42,6 +42,10 @@ public partial class ManualStoreCreditFormViewModel : ValidatableViewModel
     private bool _isBrowsingCatalog;
     private bool _isUpdatingAmountFromProducts;
     private bool _isAmountManuallyOverridden;
+    private string _pendingOperationId = Guid.NewGuid().ToString("N");
+
+    /// <summary>Stable operation key preserved across retries for manual credit creation.</summary>
+    public string PendingOperationId => _pendingOperationId;
 
     [ObservableProperty]
     private string _customerName = string.Empty;
@@ -737,13 +741,21 @@ public partial class ManualStoreCreditFormViewModel : ValidatableViewModel
                 Notes: Notes.Trim(),
                 InstallmentCount: SelectedInstallmentCount,
                 InstallmentFrequency: SelectedFrequency,
-                Items: requestedItems.Count > 0 ? requestedItems : null));
+                Items: requestedItems.Count > 0 ? requestedItems : null,
+                OperationId: _pendingOperationId));
 
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             RequestClose?.Invoke(true);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             GeneralError = ex.Message;
+            ValidationFailed?.Invoke();
+        }
+        catch (Exception)
+        {
+            GeneralError = "No se pudo confirmar si el crédito propio se registró. Reintente guardar para verificar o completar sin duplicar.";
             ValidationFailed?.Invoke();
         }
     }

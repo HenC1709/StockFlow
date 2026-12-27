@@ -72,9 +72,14 @@ public partial class MarketComboFormViewModel : ObservableObject
     private readonly string _currencyCode;
     private readonly int _defaultMinStock;
     private readonly int? _editingComboProductId;
+    private readonly int? _editingComboVersion;
     private readonly int _originalComboStock;
     private readonly Dictionary<int, int> _originalCommittedByProductId = new();
     private readonly bool _isReadOnly;
+    private string _pendingOperationId = Guid.NewGuid().ToString("N");
+
+    /// <summary>Stable operation key preserved across retries for combo creation or update.</summary>
+    public string PendingOperationId => _pendingOperationId;
 
     [ObservableProperty]
     private MarketComboProductOption? _selectedProduct;
@@ -358,6 +363,7 @@ public partial class MarketComboFormViewModel : ObservableObject
         _currencyCode = CurrencyFormatter.NormalizeCurrencyCode(currencyCode);
         _defaultMinStock = Math.Max(0, comboToEdit?.MinStock ?? defaultMinStock);
         _editingComboProductId = comboToEdit?.ComboProductId;
+        _editingComboVersion = comboToEdit?.ProductVersion;
         _originalComboStock = comboToEdit?.CurrentComboStock ?? 0;
         _isReadOnly = isReadOnly;
         BusinessName = string.IsNullOrWhiteSpace(businessName) ? "Almacén Central" : businessName.Trim();
@@ -722,7 +728,9 @@ public partial class MarketComboFormViewModel : ObservableObject
                     SalePrice: salePrice,
                     TargetComboStock: comboQty,
                     Components: componentRequests,
-                    MinStock: _defaultMinStock);
+                    MinStock: _defaultMinStock,
+                    ExpectedVersion: _editingComboVersion,
+                    OperationId: _pendingOperationId);
 
                 UpdatedResult = _inventoryService.UpdateMarketCombo(updateRequest);
             }
@@ -735,16 +743,23 @@ public partial class MarketComboFormViewModel : ObservableObject
                     SalePrice: salePrice,
                     ComboQuantity: comboQty,
                     Components: componentRequests,
-                    MinStock: _defaultMinStock);
+                    MinStock: _defaultMinStock,
+                    OperationId: _pendingOperationId);
 
                 CreatedResult = _inventoryService.AssembleMarketCombo(request);
             }
 
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             RequestClose?.Invoke(true);
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             FormError = ex.Message;
+        }
+        catch (Exception)
+        {
+            FormError = "No se pudo confirmar si el combo se guardó. Reintente guardar para verificar o completar sin duplicar.";
         }
     }
 

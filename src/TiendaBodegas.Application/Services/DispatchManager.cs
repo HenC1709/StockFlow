@@ -1,7 +1,9 @@
+using System.Globalization;
 using TiendaBodegas.Application.DTOs;
 using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Application.Services;
@@ -22,6 +24,8 @@ public class DispatchManager : IDispatchService
     private readonly IUnitOfWork? _unitOfWork;
     private readonly IProofStorageService? _proofStorageService;
     private readonly ICustomerCreditService? _customerCreditService;
+    private readonly IMarketComboRepository? _marketComboRepository;
+    private readonly IdempotencyCoordinator _idempotency;
 
     /// <summary>
     /// Initializes a new instance of <see cref="DispatchManager"/>.
@@ -36,7 +40,9 @@ public class DispatchManager : IDispatchService
         IStoreCreditRepository? storeCreditRepository = null,
         IUnitOfWork? unitOfWork = null,
         IProofStorageService? proofStorageService = null,
-        ICustomerCreditService? customerCreditService = null)
+        ICustomerCreditService? customerCreditService = null,
+        IIdempotencyRepository? idempotencyRepository = null,
+        IMarketComboRepository? marketComboRepository = null)
     {
         _dispatchRepository = dispatchRepository ?? throw new ArgumentNullException(nameof(dispatchRepository));
         _productRepository = productRepository ?? throw new ArgumentNullException(nameof(productRepository));
@@ -48,6 +54,8 @@ public class DispatchManager : IDispatchService
         _unitOfWork = unitOfWork;
         _proofStorageService = proofStorageService;
         _customerCreditService = customerCreditService;
+        _marketComboRepository = marketComboRepository;
+        _idempotency = new IdempotencyCoordinator(idempotencyRepository, authService, unitOfWork);
     }
 
     /// <inheritdoc />
@@ -93,13 +101,51 @@ public class DispatchManager : IDispatchService
         if (string.IsNullOrWhiteSpace(destination))
             throw new ArgumentException("La dirección o destino de envío es obligatorio.", nameof(request));
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "crear envíos");
-            var product = _productRepository.GetById(request.ProductId)
-                ?? throw new ArgumentException("El producto especificado no existe.", nameof(request));
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.DispatchCreate,
+            request.OperationId,
+            () => new
+            {
+                request.ProductId,
+                request.Quantity,
+                RecipientName = recipient,
+                DestinationAddress = destination,
+                PaymentMethod = (int)request.PaymentMethod,
+                DistanceKm = IdempotencyRequestHasher.ExactDecimal(request.DistanceKm),
+                request.EstimatedMinutes,
+                CustomShippingFee = IdempotencyRequestHasher.ExactDecimal(request.CustomShippingFee),
+                ReferenceCode = IdempotencyRequestHasher.PreservedTrim(request.ReferenceCode),
+                Notes = IdempotencyRequestHasher.PreservedTrim(request.Notes),
+                OriginChannel = IdempotencyRequestHasher.PreservedTrim(request.OriginChannel),
+                PaymentPlatform = IdempotencyRequestHasher.PreservedTrim(request.PaymentPlatform),
+                ProofFilePath = IdempotencyRequestHasher.PreservedTrim(request.ProofFilePath),
+                CourierName = IdempotencyRequestHasher.PreservedTrim(request.CourierName),
+                request.ShippingPaidByCustomerOnDelivery,
+                SalePaymentMethod = request.SalePaymentMethod.HasValue ? (int?)request.SalePaymentMethod.Value : null,
+                CustomerDocument = IdempotencyRequestHasher.PreservedTrim(request.CustomerDocument),
+                CustomerPhone = IdempotencyRequestHasher.PreservedTrim(request.CustomerPhone),
+                CreditDueDate = IdempotencyRequestHasher.ExactDateTime(request.CreditDueDate),
+                request.CreditInstallmentCount,
+                CreditInstallmentFrequency = (int)request.CreditInstallmentFrequency,
+                ExpectedUnitPrice = IdempotencyRequestHasher.ExactDecimal(request.ExpectedUnitPrice),
+                request.ExpectedProductVersion,
+                ExpectedCurrencyCode = IdempotencyRequestHasher.PreservedUpperTrim(request.ExpectedCurrencyCode)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthenticated(_authService, "crear envíos"),
+            executeMutation: () =>
+            {
+                var product = _productRepository.GetById(request.ProductId)
+                    ?? throw new ArgumentException("El producto especificado no existe.", nameof(request));
 
-            var settings = _settingsService.GetSettings();
+                var settings = _settingsService.GetSettings();
+                var isCombo = _marketComboRepository?.IsComboProduct(product.Id) == true;
+                ValidateDispatchCommercialPreconditions(
+                    product,
+                    isCombo,
+                    settings.CurrencyCode,
+                    request.ExpectedUnitPrice,
+                    request.ExpectedProductVersion,
+                    request.ExpectedCurrencyCode);
 
             if (!Enum.IsDefined(typeof(DispatchPaymentMethod), request.PaymentMethod))
                 throw new ArgumentException("La modalidad de pago del envío no es válida.", nameof(request));
@@ -335,304 +381,473 @@ public class DispatchManager : IDispatchService
                 actorGuid);
 
             return ToDto(order);
-        });
+            },
+            extractEntityInfo: dto => ("DispatchOrder", dto.Id));
     }
 
     /// <inheritdoc />
-    public DispatchOrderDto ApproveDispatch(int dispatchId, string reviewNotes = "")
+    public DispatchOrderDto ApproveDispatch(int dispatchId, string reviewNotes = "") =>
+        ApproveDispatch(dispatchId, reviewNotes, operationId: null);
+
+    public DispatchOrderDto ApproveDispatch(int dispatchId, string reviewNotes, string? operationId)
     {
         EnsureAdministrator("aprobar envíos");
-        return ExecuteInTransaction(() =>
-        {
-            EnsureAdministrator("aprobar envíos");
-            var order = GetRequiredOrder(dispatchId);
-            EnsureLinkedStoreCreditNotCancelled(order, "aprobar");
-            var (actorGuid, actor) = ResolveCurrentActorIdentity();
-            var previousStatus = order.Status;
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.DispatchApprove,
+            operationId,
+            () => new
+            {
+                DispatchId = dispatchId,
+                ReviewNotes = IdempotencyRequestHasher.PreservedTrim(reviewNotes)
+            },
+            authorizeInTransaction: () => EnsureAdministrator("aprobar envíos"),
+            executeMutation: () =>
+            {
+                var order = GetRequiredOrder(dispatchId);
+                EnsureLinkedStoreCreditNotCancelled(order, "aprobar");
+                var (actorGuid, actor) = ResolveCurrentActorIdentity();
+                var previousStatus = order.Status;
 
-            order.Approve(actor, reviewNotes, reviewedByGuid: actorGuid);
-            if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
-                throw new InvalidOperationException("El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.");
+                order.Approve(actor, reviewNotes, reviewedByGuid: actorGuid);
+                if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
+                {
+                    throw new ConcurrencyConflictException(
+                        "El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.",
+                        entityType: "DispatchOrder",
+                        entityId: dispatchId.ToString(CultureInfo.InvariantCulture));
+                }
 
-            var currentStock = CalculateProductStock(order.ProductId);
-            var detail = string.IsNullOrWhiteSpace(reviewNotes)
-                ? $"#ENV-{order.Id:0000} aceptado para impresión de ticket"
-                : $"#ENV-{order.Id:0000} aceptado · {reviewNotes.Trim()}";
+                var currentStock = CalculateProductStock(order.ProductId);
+                var detail = string.IsNullOrWhiteSpace(reviewNotes)
+                    ? $"#ENV-{order.Id:0000} aceptado para impresión de ticket"
+                    : $"#ENV-{order.Id:0000} aceptado · {reviewNotes.Trim()}";
 
-            RecordModification(
-                order.ProductId,
-                order.ProductSku,
-                order.ProductName,
-                "Envío aceptado",
-                0,
-                currentStock,
-                currentStock,
-                actor,
-                detail,
-                order.UpdatedAt,
-                actorGuid);
+                RecordModification(
+                    order.ProductId,
+                    order.ProductSku,
+                    order.ProductName,
+                    "Envío aceptado",
+                    0,
+                    currentStock,
+                    currentStock,
+                    actor,
+                    detail,
+                    order.UpdatedAt,
+                    actorGuid);
 
-            return ToDto(order);
-        });
+                return ToDto(order);
+            },
+            extractEntityInfo: dto => ("DispatchOrder", dto.Id));
     }
 
     /// <inheritdoc />
-    public DispatchOrderDto MarkDispatched(int dispatchId, string reviewNotes = "")
+    public DispatchOrderDto MarkDispatched(int dispatchId, string reviewNotes = "") =>
+        MarkDispatched(dispatchId, reviewNotes, operationId: null);
+
+    public DispatchOrderDto MarkDispatched(int dispatchId, string reviewNotes, string? operationId)
     {
         EnsureAdministrator("marcar envíos como despachados");
-        return ExecuteInTransaction(() =>
-        {
-            EnsureAdministrator("marcar envíos como despachados");
-            var order = GetRequiredOrder(dispatchId);
-            EnsureLinkedStoreCreditNotCancelled(order, "marcar como despachado");
-            var (actorGuid, actor) = ResolveCurrentActorIdentity();
-            var previousStatus = order.Status;
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.DispatchMarkDispatched,
+            operationId,
+            () => new
+            {
+                DispatchId = dispatchId,
+                ReviewNotes = IdempotencyRequestHasher.PreservedTrim(reviewNotes)
+            },
+            authorizeInTransaction: () => EnsureAdministrator("marcar envíos como despachados"),
+            executeMutation: () =>
+            {
+                var order = GetRequiredOrder(dispatchId);
+                EnsureLinkedStoreCreditNotCancelled(order, "marcar como despachado");
+                var (actorGuid, actor) = ResolveCurrentActorIdentity();
+                var previousStatus = order.Status;
 
-            order.MarkDispatched(actor, reviewNotes, reviewedByGuid: actorGuid);
-            if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
-                throw new InvalidOperationException("El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.");
+                order.MarkDispatched(actor, reviewNotes, reviewedByGuid: actorGuid);
+                if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
+                {
+                    throw new ConcurrencyConflictException(
+                        "El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.",
+                        entityType: "DispatchOrder",
+                        entityId: dispatchId.ToString(CultureInfo.InvariantCulture));
+                }
 
-            var currentStock = CalculateProductStock(order.ProductId);
-            var detail = string.IsNullOrWhiteSpace(reviewNotes)
-                ? $"#ENV-{order.Id:0000} entregado a transporte"
-                : $"#ENV-{order.Id:0000} despachado · {reviewNotes.Trim()}";
+                var currentStock = CalculateProductStock(order.ProductId);
+                var detail = string.IsNullOrWhiteSpace(reviewNotes)
+                    ? $"#ENV-{order.Id:0000} entregado a transporte"
+                    : $"#ENV-{order.Id:0000} despachado · {reviewNotes.Trim()}";
 
-            RecordModification(
-                order.ProductId,
-                order.ProductSku,
-                order.ProductName,
-                "Envío despachado",
-                0,
-                currentStock,
-                currentStock,
-                actor,
-                detail,
-                order.UpdatedAt,
-                actorGuid);
+                RecordModification(
+                    order.ProductId,
+                    order.ProductSku,
+                    order.ProductName,
+                    "Envío despachado",
+                    0,
+                    currentStock,
+                    currentStock,
+                    actor,
+                    detail,
+                    order.UpdatedAt,
+                    actorGuid);
 
-            return ToDto(order);
-        });
+                return ToDto(order);
+            },
+            extractEntityInfo: dto => ("DispatchOrder", dto.Id));
     }
 
     /// <inheritdoc />
     public DispatchOrderDto RegisterDispatchCollection(
         int dispatchId,
         PaymentMethodType? effectivePaymentMethod = null,
-        DateTime? collectedAt = null)
+        DateTime? collectedAt = null) =>
+        RegisterDispatchCollection(dispatchId, effectivePaymentMethod, collectedAt, operationId: null);
+
+    public DispatchOrderDto RegisterDispatchCollection(
+        int dispatchId,
+        PaymentMethodType? effectivePaymentMethod,
+        DateTime? collectedAt,
+        string? operationId)
     {
         RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCollectDispatchPayment, "registrar el cobro de envíos");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCollectDispatchPayment, "registrar el cobro de envíos");
-            var order = GetRequiredOrder(dispatchId);
-            var settings = _settingsService.GetSettings();
-            var paymentMethod = effectivePaymentMethod ?? order.SalePaymentMethod;
-
-            if (order.SalePaymentMethod == PaymentMethodType.StoreCredit)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.DispatchCollect,
+            operationId,
+            () => new
             {
-                throw new InvalidOperationException(
-                    "Los envíos a Crédito propio se cobran mediante abonos en el módulo Cartera.");
-            }
-
-            if (paymentMethod == PaymentMethodType.StoreCredit || !Enum.IsDefined(paymentMethod))
-                throw new ArgumentException("El medio de pago seleccionado no es válido para registrar el cobro.", nameof(effectivePaymentMethod));
-
-            if (!settings.IsPaymentMethodEnabled(paymentMethod))
+                DispatchId = dispatchId,
+                EffectivePaymentMethod = effectivePaymentMethod.HasValue ? (int?)effectivePaymentMethod.Value : null,
+                CollectedAt = IdempotencyRequestHasher.ExactDateTime(collectedAt)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCollectDispatchPayment, "registrar el cobro de envíos"),
+            executeMutation: () =>
             {
-                throw new InvalidOperationException(
-                    $"El medio de pago {PaymentMethodCatalog.GetLabel(paymentMethod)} está desactivado en Ajustes.");
-            }
+                var order = GetRequiredOrder(dispatchId);
+                var settings = _settingsService.GetSettings();
+                var paymentMethod = effectivePaymentMethod ?? order.SalePaymentMethod;
 
-            var (actorGuid, actor) = ResolveCurrentActorIdentity();
-            order.RegisterCollection(actorGuid, actor, paymentMethod, collectedAt);
-            if (!_dispatchRepository.TryPersistCollection(order))
-                throw new InvalidOperationException("El cobro de este envío ya fue registrado anteriormente o su estado cambió.");
+                if (order.SalePaymentMethod == PaymentMethodType.StoreCredit)
+                {
+                    throw new InvalidOperationException(
+                        "Los envíos a Crédito propio se cobran mediante abonos en el módulo Cartera.");
+                }
 
-            var currentStock = CalculateProductStock(order.ProductId);
-            RecordModification(
-                order.ProductId,
-                order.ProductSku,
-                order.ProductName,
-                "Cobro de envío",
-                0,
-                currentStock,
-                currentStock,
-                actor,
-                $"#ENV-{order.Id:0000} cobrado ({PaymentMethodCatalog.GetLabel(paymentMethod)})",
-                order.CollectedAt!.Value,
-                actorGuid);
+                if (paymentMethod == PaymentMethodType.StoreCredit || !Enum.IsDefined(paymentMethod))
+                    throw new ArgumentException("El medio de pago seleccionado no es válido para registrar el cobro.", nameof(effectivePaymentMethod));
 
-            return ToDto(order);
-        });
+                if (!settings.IsPaymentMethodEnabled(paymentMethod))
+                {
+                    throw new InvalidOperationException(
+                        $"El medio de pago {PaymentMethodCatalog.GetLabel(paymentMethod)} está desactivado en Ajustes.");
+                }
+
+                var (actorGuid, actor) = ResolveCurrentActorIdentity();
+                order.RegisterCollection(actorGuid, actor, paymentMethod, collectedAt);
+                if (!_dispatchRepository.TryPersistCollection(order))
+                {
+                    throw new ConcurrencyConflictException(
+                        "El cobro de este envío ya fue registrado anteriormente o su estado cambió.",
+                        entityType: "DispatchOrder",
+                        entityId: dispatchId.ToString(CultureInfo.InvariantCulture));
+                }
+
+                var currentStock = CalculateProductStock(order.ProductId);
+                RecordModification(
+                    order.ProductId,
+                    order.ProductSku,
+                    order.ProductName,
+                    "Cobro de envío",
+                    0,
+                    currentStock,
+                    currentStock,
+                    actor,
+                    $"#ENV-{order.Id:0000} cobrado ({PaymentMethodCatalog.GetLabel(paymentMethod)})",
+                    order.CollectedAt!.Value,
+                    actorGuid);
+
+                return ToDto(order);
+            },
+            extractEntityInfo: dto => ("DispatchOrder", dto.Id));
     }
 
     /// <inheritdoc />
     public DispatchOrderDto RegisterDispatchRefund(
         int dispatchId,
         PaymentMethodType refundPaymentMethod,
-        DateTime? refundedAt = null)
+        DateTime? refundedAt = null) =>
+        RegisterDispatchRefund(dispatchId, refundPaymentMethod, refundedAt, operationId: null);
+
+    public DispatchOrderDto RegisterDispatchRefund(
+        int dispatchId,
+        PaymentMethodType refundPaymentMethod,
+        DateTime? refundedAt,
+        string? operationId)
     {
         RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanRefundDispatchPayment, "registrar reembolsos de envíos");
 
         if (refundPaymentMethod == PaymentMethodType.StoreCredit || !PaymentMethodCatalog.IsInstallmentMethod(refundPaymentMethod))
             throw new ArgumentException("El medio de devolución seleccionado no es válido.", nameof(refundPaymentMethod));
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanRefundDispatchPayment, "registrar reembolsos de envíos");
-            var order = GetRequiredOrder(dispatchId);
-            var settings = _settingsService.GetSettings();
-
-            if (order.SalePaymentMethod == PaymentMethodType.StoreCredit)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.DispatchRefund,
+            operationId,
+            () => new
             {
-                throw new InvalidOperationException(
-                    "Los envíos a Crédito propio gestionan sus devoluciones mediante el módulo Cartera.");
-            }
-
-            if (!settings.IsPaymentMethodEnabled(refundPaymentMethod))
+                DispatchId = dispatchId,
+                RefundPaymentMethod = (int)refundPaymentMethod,
+                RefundedAt = IdempotencyRequestHasher.ExactDateTime(refundedAt)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanRefundDispatchPayment, "registrar reembolsos de envíos"),
+            executeMutation: () =>
             {
-                throw new InvalidOperationException(
-                    $"El medio de pago {PaymentMethodCatalog.GetLabel(refundPaymentMethod)} está desactivado en Ajustes.");
-            }
+                var order = GetRequiredOrder(dispatchId);
+                var settings = _settingsService.GetSettings();
 
-            var (actorGuid, actor) = ResolveCurrentActorIdentity();
-            order.RegisterRefund(actorGuid, actor, refundPaymentMethod, refundedAt);
-            if (!_dispatchRepository.TryPersistRefund(order))
-                throw new InvalidOperationException("El reembolso de este envío ya fue registrado anteriormente o su estado cambió.");
+                if (order.SalePaymentMethod == PaymentMethodType.StoreCredit)
+                {
+                    throw new InvalidOperationException(
+                        "Los envíos a Crédito propio gestionan sus devoluciones mediante el módulo Cartera.");
+                }
 
-            var currentStock = CalculateProductStock(order.ProductId);
-            RecordModification(
-                order.ProductId,
-                order.ProductSku,
-                order.ProductName,
-                "Reembolso de envío",
-                0,
-                currentStock,
-                currentStock,
-                actor,
-                $"#ENV-{order.Id:0000} reembolsado ({PaymentMethodCatalog.GetLabel(refundPaymentMethod)})",
-                order.RefundedAt!.Value,
-                actorGuid);
+                if (!settings.IsPaymentMethodEnabled(refundPaymentMethod))
+                {
+                    throw new InvalidOperationException(
+                        $"El medio de pago {PaymentMethodCatalog.GetLabel(refundPaymentMethod)} está desactivado en Ajustes.");
+                }
 
-            return ToDto(order);
-        });
+                var (actorGuid, actor) = ResolveCurrentActorIdentity();
+                order.RegisterRefund(actorGuid, actor, refundPaymentMethod, refundedAt);
+                if (!_dispatchRepository.TryPersistRefund(order))
+                {
+                    throw new ConcurrencyConflictException(
+                        "El reembolso de este envío ya fue registrado anteriormente o su estado cambió.",
+                        entityType: "DispatchOrder",
+                        entityId: dispatchId.ToString(CultureInfo.InvariantCulture));
+                }
+
+                var currentStock = CalculateProductStock(order.ProductId);
+                RecordModification(
+                    order.ProductId,
+                    order.ProductSku,
+                    order.ProductName,
+                    "Reembolso de envío",
+                    0,
+                    currentStock,
+                    currentStock,
+                    actor,
+                    $"#ENV-{order.Id:0000} reembolsado ({PaymentMethodCatalog.GetLabel(refundPaymentMethod)})",
+                    order.RefundedAt!.Value,
+                    actorGuid);
+
+                return ToDto(order);
+            },
+            extractEntityInfo: dto => ("DispatchOrder", dto.Id));
     }
 
     /// <inheritdoc />
-    public DispatchOrderDto StopDispatch(int dispatchId, string reason)
+    public DispatchOrderDto StopDispatch(int dispatchId, string reason) =>
+        StopDispatch(dispatchId, reason, operationId: null);
+
+    public DispatchOrderDto StopDispatch(int dispatchId, string reason, string? operationId)
     {
         EnsureAdministrator("detener envíos");
-        return ExecuteInTransaction(() =>
-        {
-            EnsureAdministrator("detener envíos");
-            var order = GetRequiredOrder(dispatchId);
-            var (actorGuid, actor) = ResolveCurrentActorIdentity();
-            var shouldRestore = !order.StockRestored;
-            var previousStatus = order.Status;
-
-            order.Stop(actor, reason, reviewedByGuid: actorGuid);
-            if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
-                throw new InvalidOperationException("El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.");
-            CancelLinkedStoreCredit(order, $"Envío #ENV-{order.Id:0000} detenido: {order.ReviewNotes}", actorGuid, actor);
-
-            var previousStock = CalculateProductStock(order.ProductId);
-            var restoredDelta = 0;
-
-            if (shouldRestore)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.DispatchStop,
+            operationId,
+            () => new
             {
-                var restoreNote = $"Reintegro por envío detenido #ENV-{order.Id:0000}: {order.ReviewNotes}";
-                var restoreCurrency = string.IsNullOrWhiteSpace(order.CurrencyCode)
-                    ? _settingsService.GetSettings().CurrencyCode
-                    : order.CurrencyCode;
-                _movementRepository.Add(new StockMovement(
+                DispatchId = dispatchId,
+                Reason = IdempotencyRequestHasher.PreservedTrim(reason)
+            },
+            authorizeInTransaction: () => EnsureAdministrator("detener envíos"),
+            executeMutation: () =>
+            {
+                var order = GetRequiredOrder(dispatchId);
+                var (actorGuid, actor) = ResolveCurrentActorIdentity();
+                var shouldRestore = !order.StockRestored;
+                var previousStatus = order.Status;
+
+                order.Stop(actor, reason, reviewedByGuid: actorGuid);
+                if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
+                {
+                    throw new ConcurrencyConflictException(
+                        "El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.",
+                        entityType: "DispatchOrder",
+                        entityId: dispatchId.ToString(CultureInfo.InvariantCulture));
+                }
+                CancelLinkedStoreCredit(order, $"Envío #ENV-{order.Id:0000} detenido: {order.ReviewNotes}", actorGuid, actor);
+
+                var previousStock = CalculateProductStock(order.ProductId);
+                var restoredDelta = 0;
+
+                if (shouldRestore)
+                {
+                    var restoreNote = $"Reintegro por envío detenido #ENV-{order.Id:0000}: {order.ReviewNotes}";
+                    var restoreCurrency = string.IsNullOrWhiteSpace(order.CurrencyCode)
+                        ? _settingsService.GetSettings().CurrencyCode
+                        : order.CurrencyCode;
+                    _movementRepository.Add(new StockMovement(
+                        order.ProductId,
+                        order.Quantity,
+                        MovementType.Entry,
+                        restoreNote,
+                        order.UpdatedAt,
+                        actorGuid,
+                        actor,
+                        unitPrice: order.UnitPrice,
+                        currencyCode: restoreCurrency,
+                        productSku: order.ProductSku,
+                        originType: MovementOriginType.DispatchRestore));
+                    restoredDelta = order.Quantity;
+                }
+
+                RecordModification(
                     order.ProductId,
-                    order.Quantity,
-                    MovementType.Entry,
-                    restoreNote,
-                    order.UpdatedAt,
-                    actorGuid,
+                    order.ProductSku,
+                    order.ProductName,
+                    "Envío detenido",
+                    restoredDelta,
+                    previousStock,
+                    previousStock + restoredDelta,
                     actor,
-                    unitPrice: order.UnitPrice,
-                    currencyCode: restoreCurrency,
-                    productSku: order.ProductSku,
-                    originType: MovementOriginType.DispatchRestore));
-                restoredDelta = order.Quantity;
-            }
+                    $"#ENV-{order.Id:0000} detenido · {order.ReviewNotes}",
+                    order.UpdatedAt,
+                    actorGuid);
 
-            RecordModification(
-                order.ProductId,
-                order.ProductSku,
-                order.ProductName,
-                "Envío detenido",
-                restoredDelta,
-                previousStock,
-                previousStock + restoredDelta,
-                actor,
-                $"#ENV-{order.Id:0000} detenido · {order.ReviewNotes}",
-                order.UpdatedAt,
-                actorGuid);
-
-            return ToDto(order);
-        });
+                return ToDto(order);
+            },
+            extractEntityInfo: dto => ("DispatchOrder", dto.Id));
     }
 
     /// <inheritdoc />
-    public DispatchOrderDto ReturnDispatch(int dispatchId, string reason)
+    public DispatchOrderDto ReturnDispatch(int dispatchId, string reason) =>
+        ReturnDispatch(dispatchId, reason, operationId: null);
+
+    public DispatchOrderDto ReturnDispatch(int dispatchId, string reason, string? operationId)
     {
         EnsureAdministrator("registrar devoluciones de envíos");
-        return ExecuteInTransaction(() =>
-        {
-            EnsureAdministrator("registrar devoluciones de envíos");
-            var order = GetRequiredOrder(dispatchId);
-            var (actorGuid, actor) = ResolveCurrentActorIdentity();
-            var shouldRestore = !order.StockRestored;
-            var previousStatus = order.Status;
-
-            order.MarkReturned(actor, reason, reviewedByGuid: actorGuid);
-            if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
-                throw new InvalidOperationException("El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.");
-            CancelLinkedStoreCredit(order, $"Devolución envío #ENV-{order.Id:0000}: {order.ReviewNotes}", actorGuid, actor);
-
-            var previousStock = CalculateProductStock(order.ProductId);
-            var restoredDelta = 0;
-
-            if (shouldRestore)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.DispatchReturn,
+            operationId,
+            () => new
             {
-                var restoreNote = $"Devolución de envío #ENV-{order.Id:0000}: {order.ReviewNotes}";
-                var restoreCurrency = string.IsNullOrWhiteSpace(order.CurrencyCode)
-                    ? _settingsService.GetSettings().CurrencyCode
-                    : order.CurrencyCode;
-                _movementRepository.Add(new StockMovement(
+                DispatchId = dispatchId,
+                Reason = IdempotencyRequestHasher.PreservedTrim(reason)
+            },
+            authorizeInTransaction: () => EnsureAdministrator("registrar devoluciones de envíos"),
+            executeMutation: () =>
+            {
+                var order = GetRequiredOrder(dispatchId);
+                var (actorGuid, actor) = ResolveCurrentActorIdentity();
+                var shouldRestore = !order.StockRestored;
+                var previousStatus = order.Status;
+
+                order.MarkReturned(actor, reason, reviewedByGuid: actorGuid);
+                if (!_dispatchRepository.TryUpdateStatusTransition(order, previousStatus))
+                {
+                    throw new ConcurrencyConflictException(
+                        "El estado del envío cambió de forma concurrente. Actualice la vista e intente nuevamente.",
+                        entityType: "DispatchOrder",
+                        entityId: dispatchId.ToString(CultureInfo.InvariantCulture));
+                }
+                CancelLinkedStoreCredit(order, $"Devolución envío #ENV-{order.Id:0000}: {order.ReviewNotes}", actorGuid, actor);
+
+                var previousStock = CalculateProductStock(order.ProductId);
+                var restoredDelta = 0;
+
+                if (shouldRestore)
+                {
+                    var restoreNote = $"Devolución de envío #ENV-{order.Id:0000}: {order.ReviewNotes}";
+                    var restoreCurrency = string.IsNullOrWhiteSpace(order.CurrencyCode)
+                        ? _settingsService.GetSettings().CurrencyCode
+                        : order.CurrencyCode;
+                    _movementRepository.Add(new StockMovement(
+                        order.ProductId,
+                        order.Quantity,
+                        MovementType.Entry,
+                        restoreNote,
+                        order.UpdatedAt,
+                        actorGuid,
+                        actor,
+                        unitPrice: order.UnitPrice,
+                        currencyCode: restoreCurrency,
+                        productSku: order.ProductSku,
+                        originType: MovementOriginType.DispatchRestore));
+                    restoredDelta = order.Quantity;
+                }
+
+                RecordModification(
                     order.ProductId,
-                    order.Quantity,
-                    MovementType.Entry,
-                    restoreNote,
-                    order.UpdatedAt,
-                    actorGuid,
+                    order.ProductSku,
+                    order.ProductName,
+                    "Devolución de envío",
+                    restoredDelta,
+                    previousStock,
+                    previousStock + restoredDelta,
                     actor,
-                    unitPrice: order.UnitPrice,
-                    currencyCode: restoreCurrency,
-                    productSku: order.ProductSku,
-                    originType: MovementOriginType.DispatchRestore));
-                restoredDelta = order.Quantity;
-            }
+                    $"#ENV-{order.Id:0000} devuelto · {order.ReviewNotes}",
+                    order.UpdatedAt,
+                    actorGuid);
 
-            RecordModification(
-                order.ProductId,
-                order.ProductSku,
-                order.ProductName,
-                "Devolución de envío",
-                restoredDelta,
-                previousStock,
-                previousStock + restoredDelta,
-                actor,
-                $"#ENV-{order.Id:0000} devuelto · {order.ReviewNotes}",
-                order.UpdatedAt,
-                actorGuid);
+                return ToDto(order);
+            },
+            extractEntityInfo: dto => ("DispatchOrder", dto.Id));
+    }
 
-            return ToDto(order);
-        });
+    private static void ValidateDispatchCommercialPreconditions(
+        Product product,
+        bool isCombo,
+        string activeCurrency,
+        decimal? expectedUnitPrice,
+        int? expectedProductVersion,
+        string? expectedCurrencyCode)
+    {
+        var normalizedActiveCurrency = CurrencyFormatter.NormalizeCurrencyCode(activeCurrency);
+        if (!string.IsNullOrWhiteSpace(expectedCurrencyCode)
+            && !string.Equals(expectedCurrencyCode.Trim(), normalizedActiveCurrency, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new StaleCommercialDataException(
+                $"La moneda activa de la tienda cambió ({expectedCurrencyCode.Trim().ToUpperInvariant()} a {normalizedActiveCurrency}). Actualice los datos antes de confirmar el envío.",
+                expectedCurrencyCode: expectedCurrencyCode.Trim().ToUpperInvariant(),
+                currentCurrencyCode: normalizedActiveCurrency,
+                entityType: isCombo ? "MarketCombo" : "Product",
+                entityId: product.Id.ToString(CultureInfo.InvariantCulture));
+        }
+
+        var versionMismatch = expectedProductVersion.HasValue && product.Version != expectedProductVersion.Value;
+        var priceMismatch = false;
+        if (expectedUnitPrice.HasValue)
+        {
+            var normalizedExpected = PaymentMethodCatalog.NormalizeMonetaryAmount(expectedUnitPrice.Value, normalizedActiveCurrency);
+            var normalizedCurrent = PaymentMethodCatalog.NormalizeMonetaryAmount(product.SalePrice, normalizedActiveCurrency);
+            priceMismatch = normalizedExpected != normalizedCurrent;
+        }
+
+        if (!versionMismatch && !priceMismatch)
+            return;
+
+        var detail = new StaleCommercialItemDetail(
+            ProductId: product.Id,
+            ProductName: product.Name,
+            IsCombo: isCombo,
+            ExpectedUnitPrice: expectedUnitPrice,
+            CurrentUnitPrice: product.SalePrice,
+            ExpectedVersion: expectedProductVersion,
+            CurrentVersion: product.Version);
+
+        var message = priceMismatch
+            ? $"El precio de '{product.Name}' cambió en el catálogo ({CurrencyFormatter.Format(expectedUnitPrice!.Value, normalizedActiveCurrency)} a {CurrencyFormatter.Format(product.SalePrice, normalizedActiveCurrency)}). Actualice la vista y confirme nuevamente."
+            : (isCombo
+                ? $"El combo '{product.Name}' cambió su composición o precio en el catálogo. Actualice la vista y confirme nuevamente."
+                : $"El producto '{product.Name}' cambió en el catálogo. Actualice la vista y confirme nuevamente.");
+
+        throw new StaleCommercialDataException(
+            message,
+            changedItems: [detail],
+            entityType: isCombo ? "MarketCombo" : "Product",
+            entityId: product.Id.ToString(CultureInfo.InvariantCulture),
+            expectedVersion: expectedProductVersion,
+            currentVersion: product.Version);
     }
 
     /// <inheritdoc />

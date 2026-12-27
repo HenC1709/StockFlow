@@ -21,6 +21,7 @@ public sealed class CashClosureManager : ICashClosureService
     private readonly ISettingsService? _settingsService;
     private readonly IAuthService? _authService;
     private readonly IUnitOfWork? _unitOfWork;
+    private readonly IdempotencyCoordinator _idempotency;
 
     /// <summary>Initializes a new instance of <see cref="CashClosureManager"/>.</summary>
     public CashClosureManager(
@@ -32,7 +33,8 @@ public sealed class CashClosureManager : ICashClosureService
         IStoreCreditRepository? storeCreditRepository = null,
         ISettingsService? settingsService = null,
         IAuthService? authService = null,
-        IUnitOfWork? unitOfWork = null)
+        IUnitOfWork? unitOfWork = null,
+        IIdempotencyRepository? idempotencyRepository = null)
     {
         _closureRepository = closureRepository ?? throw new ArgumentNullException(nameof(closureRepository));
         _movementRepository = movementRepository ?? throw new ArgumentNullException(nameof(movementRepository));
@@ -43,6 +45,7 @@ public sealed class CashClosureManager : ICashClosureService
         _settingsService = settingsService;
         _authService = authService;
         _unitOfWork = unitOfWork;
+        _idempotency = new IdempotencyCoordinator(idempotencyRepository, authService, unitOfWork);
     }
 
     /// <inheritdoc />
@@ -130,47 +133,64 @@ public sealed class CashClosureManager : ICashClosureService
         if (request.CountedCash < 0m)
             throw new ArgumentOutOfRangeException(nameof(request), "El efectivo contado no puede ser negativo.");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "registrar un cierre de caja");
-            var (targetGuid, targetName) = ResolveTargetEmployee(request.EmployeeGuid);
-
-            if (_closureRepository.HasOverlappingPeriod(targetGuid, request.PeriodStart, request.PeriodEnd))
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CashClosureRegister,
+            request.OperationId,
+            () => new
             {
-                throw new InvalidOperationException(
-                    "Ya existe un cierre de caja registrado que se solapa con el horario seleccionado para este empleado.");
-            }
+                EmployeeGuid = IdempotencyRequestHasher.ExactGuid(request.EmployeeGuid),
+                PeriodStart = IdempotencyRequestHasher.ExactDateTime(request.PeriodStart),
+                PeriodEnd = IdempotencyRequestHasher.ExactDateTime(request.PeriodEnd),
+                OpeningFloat = IdempotencyRequestHasher.ExactDecimal(request.OpeningFloat),
+                CountedCash = IdempotencyRequestHasher.ExactDecimal(request.CountedCash),
+                Notes = IdempotencyRequestHasher.PreservedTrim(request.Notes)
+            },
+            authorizeInTransaction: () =>
+            {
+                RolePermissions.EnsureAuthenticated(_authService, "registrar un cierre de caja");
+                _ = ResolveTargetEmployee(request.EmployeeGuid);
+            },
+            executeMutation: () =>
+            {
+                var (targetGuid, targetName) = ResolveTargetEmployee(request.EmployeeGuid);
 
-            var breakdown = ComputeShiftBreakdown(targetGuid, request.PeriodStart, request.PeriodEnd);
-            var currencyCode = ResolveCurrencyCode();
-            var (actorGuid, actorName) = ResolveCurrentActor();
+                if (_closureRepository.HasOverlappingPeriod(targetGuid, request.PeriodStart, request.PeriodEnd))
+                {
+                    throw new InvalidOperationException(
+                        "Ya existe un cierre de caja registrado que se solapa con el horario seleccionado para este empleado.");
+                }
 
-            var closure = new CashClosure(
-                employeeGuid: targetGuid,
-                employeeName: targetName,
-                periodStart: request.PeriodStart,
-                periodEnd: request.PeriodEnd,
-                currencyCode: currencyCode,
-                openingFloat: request.OpeningFloat,
-                cashSalesAmount: breakdown.CashSales,
-                cashCreditPaymentsAmount: breakdown.CashCreditPayments,
-                cashRefundsAmount: breakdown.CashRefunds,
-                countedCash: request.CountedCash,
-                transferAmount: breakdown.TransferNet,
-                cardAmount: breakdown.CardNet,
-                addiAmount: breakdown.AddiNet,
-                sistecreditoAmount: breakdown.SistecreditoNet,
-                storeCreditSalesAmount: breakdown.StoreCreditSales,
-                salesCount: breakdown.SalesCount,
-                creditPaymentsCount: breakdown.CreditPaymentsCount,
-                notes: request.Notes,
-                closedByGuid: actorGuid,
-                closedByName: actorName,
-                closedAt: DateTime.Now);
+                var breakdown = ComputeShiftBreakdown(targetGuid, request.PeriodStart, request.PeriodEnd);
+                var currencyCode = ResolveCurrencyCode();
+                var (actorGuid, actorName) = ResolveCurrentActor();
 
-            _closureRepository.Add(closure);
-            return MapToDto(closure, breakdown.PendingDispatchesCount);
-        });
+                var closure = new CashClosure(
+                    employeeGuid: targetGuid,
+                    employeeName: targetName,
+                    periodStart: request.PeriodStart,
+                    periodEnd: request.PeriodEnd,
+                    currencyCode: currencyCode,
+                    openingFloat: request.OpeningFloat,
+                    cashSalesAmount: breakdown.CashSales,
+                    cashCreditPaymentsAmount: breakdown.CashCreditPayments,
+                    cashRefundsAmount: breakdown.CashRefunds,
+                    countedCash: request.CountedCash,
+                    transferAmount: breakdown.TransferNet,
+                    cardAmount: breakdown.CardNet,
+                    addiAmount: breakdown.AddiNet,
+                    sistecreditoAmount: breakdown.SistecreditoNet,
+                    storeCreditSalesAmount: breakdown.StoreCreditSales,
+                    salesCount: breakdown.SalesCount,
+                    creditPaymentsCount: breakdown.CreditPaymentsCount,
+                    notes: request.Notes,
+                    closedByGuid: actorGuid,
+                    closedByName: actorName,
+                    closedAt: DateTime.Now);
+
+                _closureRepository.Add(closure);
+                return MapToDto(closure, breakdown.PendingDispatchesCount);
+            },
+            extractEntityInfo: dto => ("CashClosure", dto.Id));
     }
 
     /// <inheritdoc />

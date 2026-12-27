@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Data.Sqlite;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Infrastructure.Persistence.Sqlite.Repositories;
@@ -233,7 +234,13 @@ public sealed class SqliteCustomerCreditRepository : ICustomerCreditRepository
         BindCreditLineParams(cmd, line);
 
         if (cmd.ExecuteNonQuery() == 0)
-            throw new InvalidOperationException("La línea de crédito fue modificada por otra operación simultánea. Recargue e intente nuevamente.");
+        {
+            throw new ConcurrencyConflictException(
+                "La línea de crédito fue modificada por otra operación simultánea. Recargue e intente nuevamente.",
+                entityType: "CustomerCreditLine",
+                entityId: line.Id.ToString(CultureInfo.InvariantCulture),
+                expectedVersion: line.ExpectedVersion);
+        }
 
         line.SyncPersistedVersion();
     }
@@ -346,7 +353,8 @@ public sealed class SqliteCustomerCreditRepository : ICustomerCreditRepository
                 ReviewedByName = @ReviewedByName,
                 ReviewedAtUtc = @ReviewedAtUtc,
                 ReviewNotes = @ReviewNotes
-            WHERE Id = @Id;
+            WHERE Id = @Id
+              AND Status = 0;
             """;
         cmd.Parameters.AddWithValue("@Id", request.Id);
         cmd.Parameters.AddWithValue("@Status", (int)request.Status);
@@ -357,7 +365,12 @@ public sealed class SqliteCustomerCreditRepository : ICustomerCreditRepository
         cmd.Parameters.AddWithValue("@ReviewNotes", request.ReviewNotes);
 
         if (cmd.ExecuteNonQuery() == 0)
-            throw new InvalidOperationException($"No se encontró la solicitud Id={request.Id} para actualizar.");
+        {
+            throw new ConcurrencyConflictException(
+                "La solicitud de crédito ya fue resuelta o modificada por otra operación simultánea. Recargue e intente nuevamente.",
+                entityType: "CreditAuthorizationRequest",
+                entityId: request.Id.ToString(CultureInfo.InvariantCulture));
+        }
     }
 
     public void AddSaleItems(IEnumerable<StoreCreditSaleItem> items)

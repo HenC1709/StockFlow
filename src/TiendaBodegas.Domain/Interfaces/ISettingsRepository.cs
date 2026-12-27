@@ -16,4 +16,14 @@ public interface ISettingsRepository
     /// Persists the updated application settings instance.
     /// </summary>
     void Save(AppSettings settings);
+
+    /// <summary>
+    /// Persists only the visual theme mode without modifying commercial fields or advancing <see cref="AppSettings.Version"/>.
+    /// </summary>
+    void SaveThemeMode(string themeMode)
+    {
+        var current = Get();
+        current.UpdateThemeOnly(themeMode);
+        Save(current);
+    }
 }

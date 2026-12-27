@@ -419,7 +419,8 @@ public sealed record CreateStoreCreditRequest(
     string Notes = "",
     int InstallmentCount = 1,
     InstallmentFrequency InstallmentFrequency = InstallmentFrequency.Monthly,
-    IReadOnlyList<StoreCreditProductItem>? Items = null);
+    IReadOnlyList<StoreCreditProductItem>? Items = null,
+    string? OperationId = null);
 
 /// <summary>
 /// Request payload for recording an installment or final settlement against an open store credit account.

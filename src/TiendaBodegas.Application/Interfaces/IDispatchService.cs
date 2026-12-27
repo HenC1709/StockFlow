@@ -24,10 +24,16 @@ public interface IDispatchService
     /// </summary>
     DispatchOrderDto ApproveDispatch(int dispatchId, string reviewNotes = "");
 
+    DispatchOrderDto ApproveDispatch(int dispatchId, string reviewNotes, string? operationId) =>
+        ApproveDispatch(dispatchId, reviewNotes);
+
     /// <summary>
     /// Marks an approved dispatch as handed off for delivery (administrator only).
     /// </summary>
     DispatchOrderDto MarkDispatched(int dispatchId, string reviewNotes = "");
+
+    DispatchOrderDto MarkDispatched(int dispatchId, string reviewNotes, string? operationId) =>
+        MarkDispatched(dispatchId, reviewNotes);
 
     /// <summary>
     /// Explicitly confirms effective monetary collection for a dispatch under the authenticated employee's identity.
@@ -38,6 +44,13 @@ public interface IDispatchService
         DateTime? collectedAt = null) =>
         throw new NotSupportedException("El registro de cobros de envío no está soportado por esta implementación.");
 
+    DispatchOrderDto RegisterDispatchCollection(
+        int dispatchId,
+        PaymentMethodType? effectivePaymentMethod,
+        DateTime? collectedAt,
+        string? operationId) =>
+        RegisterDispatchCollection(dispatchId, effectivePaymentMethod, collectedAt);
+
     /// <summary>
     /// Explicitly confirms an effective full monetary refund for a stopped or returned dispatch that was previously collected.
     /// </summary>
@@ -47,15 +60,28 @@ public interface IDispatchService
         DateTime? refundedAt = null) =>
         throw new NotSupportedException("El registro de reembolsos de envío no está soportado por esta implementación.");
 
+    DispatchOrderDto RegisterDispatchRefund(
+        int dispatchId,
+        PaymentMethodType refundPaymentMethod,
+        DateTime? refundedAt,
+        string? operationId) =>
+        RegisterDispatchRefund(dispatchId, refundPaymentMethod, refundedAt);
+
     /// <summary>
     /// Stops a pending or approved dispatch (for example, fake payment proof) and automatically restores reserved stock.
     /// </summary>
     DispatchOrderDto StopDispatch(int dispatchId, string reason);
 
+    DispatchOrderDto StopDispatch(int dispatchId, string reason, string? operationId) =>
+        StopDispatch(dispatchId, reason);
+
     /// <summary>
     /// Marks an approved or dispatched order as returned by the customer and automatically restores stock.
     /// </summary>
     DispatchOrderDto ReturnDispatch(int dispatchId, string reason);
+
+    DispatchOrderDto ReturnDispatch(int dispatchId, string reason, string? operationId) =>
+        ReturnDispatch(dispatchId, reason);
 
     /// <summary>
     /// Retrieves managed dispatch orders matching optional filter criteria, ordered newest first.

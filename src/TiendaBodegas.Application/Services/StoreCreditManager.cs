@@ -2,6 +2,7 @@ using TiendaBodegas.Application.DTOs;
 using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Application.Services;
@@ -23,6 +24,7 @@ public class StoreCreditManager : IStoreCreditService
     private readonly IProductRepository? _productRepository;
     private readonly IStockMovementRepository? _movementRepository;
     private readonly ICustomerCreditService? _customerCreditService;
+    private readonly IdempotencyCoordinator _idempotency;
 
     /// <summary>Initializes a new instance of <see cref="StoreCreditManager"/>.</summary>
     public StoreCreditManager(
@@ -34,7 +36,8 @@ public class StoreCreditManager : IStoreCreditService
         IQrSigningKeyProvider? signingKeyProvider = null,
         IProductRepository? productRepository = null,
         IStockMovementRepository? movementRepository = null,
-        ICustomerCreditService? customerCreditService = null)
+        ICustomerCreditService? customerCreditService = null,
+        IIdempotencyRepository? idempotencyRepository = null)
     {
         _creditRepository = creditRepository ?? throw new ArgumentNullException(nameof(creditRepository));
         _authService = authService;
@@ -45,6 +48,7 @@ public class StoreCreditManager : IStoreCreditService
         _productRepository = productRepository;
         _movementRepository = movementRepository;
         _customerCreditService = customerCreditService;
+        _idempotency = new IdempotencyCoordinator(idempotencyRepository, authService, unitOfWork);
     }
 
     /// <inheritdoc />
@@ -63,84 +67,121 @@ public class StoreCreditManager : IStoreCreditService
             throw;
         }
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureOwner(_authService, "registrar créditos manuales de saldo");
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-            var summary = string.IsNullOrWhiteSpace(request.ProductSummary)
-                ? "Crédito manual de tienda"
-                : request.ProductSummary.Trim();
-            var activeCurrency = ResolveActiveCurrency();
-
-            var validatedItems = ValidateAndPrepareProductItems(request.Items);
-
-            var account = new StoreCreditAccount(
-                customerName: request.CustomerName,
-                originalAmount: request.OriginalAmount,
-                productSummary: summary,
-                movementId: null,
-                dispatchId: null,
-                customerDocument: request.CustomerDocument,
-                customerPhone: request.CustomerPhone,
-                dueDate: null,
-                notes: request.Notes,
-                createdByGuid: actorGuid,
-                createdByName: actorName,
-                currencyCode: activeCurrency,
-                installmentCount: request.InstallmentCount,
-                installmentFrequency: request.InstallmentFrequency,
-                isLegacyManual: true);
-
-            _creditRepository.AddAccount(account);
-
-            if (validatedItems.Count > 0)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditManualCreate,
+            request.OperationId,
+            () => new
             {
-                var movementNotes = string.IsNullOrWhiteSpace(account.Notes)
-                    ? $"Salida por crédito propio #CR-{account.Id:0000} · {account.CustomerName}"
-                    : $"Salida por crédito propio #CR-{account.Id:0000} · {account.CustomerName} · {account.Notes}";
-
-                foreach (var (product, quantity) in validatedItems)
+                CustomerName = IdempotencyRequestHasher.PreservedTrim(request.CustomerName),
+                OriginalAmount = IdempotencyRequestHasher.ExactDecimal(request.OriginalAmount),
+                ProductSummary = IdempotencyRequestHasher.PreservedTrim(request.ProductSummary),
+                CustomerDocument = IdempotencyRequestHasher.PreservedTrim(request.CustomerDocument),
+                CustomerPhone = IdempotencyRequestHasher.PreservedTrim(request.CustomerPhone),
+                DueDate = IdempotencyRequestHasher.ExactDateTime(request.DueDate),
+                Notes = IdempotencyRequestHasher.PreservedTrim(request.Notes),
+                request.InstallmentCount,
+                InstallmentFrequency = (int)request.InstallmentFrequency,
+                Items = request.Items is null
+                    ? null
+                    : request.Items
+                        .OrderBy(i => i.ProductId)
+                        .ThenBy(i => i.Quantity)
+                        .Select(i => new { i.ProductId, i.Quantity })
+                        .ToArray()
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureOwner(_authService, "registrar créditos manuales de saldo"),
+            checkLegacyDuplicateBeforeMutation: key =>
+            {
+                if (_creditRepository.GetAccountByOperationId(key) != null
+                    || _creditRepository.GetAuditEntryByTransactionId(key) != null)
                 {
-                    var exitMovement = new StockMovement(
-                        productId: product.Id,
-                        quantity: quantity,
-                        movementType: MovementType.Exit,
-                        notes: movementNotes,
-                        date: account.CreatedAt,
-                        performedByGuid: actorGuid,
-                        performedByName: actorName,
-                        paymentMethod: PaymentMethodType.StoreCredit,
-                        paymentReference: $"#CR-{account.Id:0000}",
-                        customerName: account.CustomerName,
-                        unitPrice: product.SalePrice,
-                        currencyCode: activeCurrency,
-                        productSku: product.SKU,
-                        originType: MovementOriginType.Standard);
-                    _movementRepository!.Add(exitMovement);
-                    _creditRepository.AddStockMovementLink(account.Id, exitMovement.Id, product.Id, quantity);
+                    throw new IdempotencyConflictException(
+                        "Este crédito manual ya fue registrado antes de SQLite v30 sin snapshot recuperable.",
+                        IdempotencyOperationTypes.CreditManualCreate,
+                        key,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
                 }
-            }
+            },
+            executeMutation: () =>
+            {
+                var explicitOperationId = IdempotencyCoordinator.NormalizeKey(request.OperationId);
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var summary = string.IsNullOrWhiteSpace(request.ProductSummary)
+                    ? "Crédito manual de tienda"
+                    : request.ProductSummary.Trim();
+                var activeCurrency = ResolveActiveCurrency();
 
-            _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                transactionId: $"OP-CRT-{Guid.NewGuid():N}",
-                storeCreditAccountId: account.Id,
-                paymentId: null,
-                eventType: "Creation",
-                occurredAt: account.CreatedAt,
-                actorGuid: actorGuid,
-                actorName: actorName,
-                previousBalance: 0m,
-                newBalance: account.RemainingBalance,
-                amount: account.OriginalAmount,
-                paymentMethod: PaymentMethodType.StoreCredit,
-                previousStatus: StoreCreditStatus.Open,
-                newStatus: account.Status,
-                receiptReference: $"#CR-{account.Id:0000}",
-                notes: string.IsNullOrWhiteSpace(account.Notes) ? account.ProductSummary : account.Notes,
-                currencyCode: activeCurrency));
+                var validatedItems = ValidateAndPrepareProductItems(request.Items);
 
-            return ToAccountDto(account);
-        });
+                var account = new StoreCreditAccount(
+                    customerName: request.CustomerName,
+                    originalAmount: request.OriginalAmount,
+                    productSummary: summary,
+                    movementId: null,
+                    dispatchId: null,
+                    customerDocument: request.CustomerDocument,
+                    customerPhone: request.CustomerPhone,
+                    dueDate: null,
+                    notes: request.Notes,
+                    createdByGuid: actorGuid,
+                    createdByName: actorName,
+                    currencyCode: activeCurrency,
+                    installmentCount: request.InstallmentCount,
+                    installmentFrequency: request.InstallmentFrequency,
+                    isLegacyManual: true,
+                    operationId: explicitOperationId ?? string.Empty);
+
+                _creditRepository.AddAccount(account);
+
+                if (validatedItems.Count > 0)
+                {
+                    var movementNotes = string.IsNullOrWhiteSpace(account.Notes)
+                        ? $"Salida por crédito propio #CR-{account.Id:0000} · {account.CustomerName}"
+                        : $"Salida por crédito propio #CR-{account.Id:0000} · {account.CustomerName} · {account.Notes}";
+
+                    foreach (var (product, quantity) in validatedItems)
+                    {
+                        var exitMovement = new StockMovement(
+                            productId: product.Id,
+                            quantity: quantity,
+                            movementType: MovementType.Exit,
+                            notes: movementNotes,
+                            date: account.CreatedAt,
+                            performedByGuid: actorGuid,
+                            performedByName: actorName,
+                            paymentMethod: PaymentMethodType.StoreCredit,
+                            paymentReference: $"#CR-{account.Id:0000}",
+                            customerName: account.CustomerName,
+                            unitPrice: product.SalePrice,
+                            currencyCode: activeCurrency,
+                            productSku: product.SKU,
+                            originType: MovementOriginType.Standard);
+                        _movementRepository!.Add(exitMovement);
+                        _creditRepository.AddStockMovementLink(account.Id, exitMovement.Id, product.Id, quantity);
+                    }
+                }
+
+                _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
+                    transactionId: explicitOperationId ?? $"OP-CRT-{Guid.NewGuid():N}",
+                    storeCreditAccountId: account.Id,
+                    paymentId: null,
+                    eventType: "Creation",
+                    occurredAt: account.CreatedAt,
+                    actorGuid: actorGuid,
+                    actorName: actorName,
+                    previousBalance: 0m,
+                    newBalance: account.RemainingBalance,
+                    amount: account.OriginalAmount,
+                    paymentMethod: PaymentMethodType.StoreCredit,
+                    previousStatus: StoreCreditStatus.Open,
+                    newStatus: account.Status,
+                    receiptReference: $"#CR-{account.Id:0000}",
+                    notes: string.IsNullOrWhiteSpace(account.Notes) ? account.ProductSummary : account.Notes,
+                    currencyCode: activeCurrency));
+
+                return ToAccountDto(account);
+            },
+            extractEntityInfo: dto => ("StoreCreditAccount", dto.Id));
     }
 
     /// <inheritdoc />
@@ -154,86 +195,115 @@ public class StoreCreditManager : IStoreCreditService
         if (request.Amount <= 0m)
             throw new ArgumentOutOfRangeException(nameof(request), "El monto del abono debe ser mayor a cero.");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "registrar abonos de cartera");
-            var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
-                ? null
-                : request.OperationId.Trim();
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditPayment,
+            request.OperationId,
+            () => new
+            {
+                request.StoreCreditAccountId,
+                Amount = IdempotencyRequestHasher.ExactDecimal(request.Amount),
+                PaymentMethod = (int)request.PaymentMethod,
+                ReferenceCode = IdempotencyRequestHasher.PreservedTrim(request.ReferenceCode),
+                Notes = IdempotencyRequestHasher.PreservedTrim(request.Notes),
+                OverpaymentHandling = (int)request.OverpaymentHandling
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthenticated(_authService, "registrar abonos de cartera"),
+            checkLegacyDuplicateBeforeMutation: key =>
+            {
+                if (_creditRepository.GetPaymentByOperationId(key) != null
+                    || _creditRepository.GetAuditEntryByTransactionId(key) != null)
+                {
+                    throw new IdempotencyConflictException(
+                        "Este abono ya fue registrado antes de SQLite v30 sin snapshot recuperable.",
+                        IdempotencyOperationTypes.CreditPayment,
+                        key,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                }
+            },
+            executeMutation: () =>
+            {
+                var explicitOperationId = IdempotencyCoordinator.NormalizeKey(request.OperationId);
 
-            if (explicitOperationId != null && _creditRepository.GetPaymentByOperationId(explicitOperationId) != null)
-                throw new InvalidOperationException("Este pago ya fue registrado anteriormente (operación duplicada).");
+                if (explicitOperationId != null && _creditRepository.GetPaymentByOperationId(explicitOperationId) != null)
+                {
+                    throw new IdempotencyConflictException(
+                        "Este pago ya fue registrado anteriormente (operación duplicada).",
+                        IdempotencyOperationTypes.CreditPayment,
+                        explicitOperationId,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                }
 
-            var account = GetRequiredAccount(request.StoreCreditAccountId);
-            var paymentCurrency = string.IsNullOrWhiteSpace(account.CurrencyCode)
-                ? ResolveActiveCurrency()
-                : account.CurrencyCode;
-            var normalizedAmount = PaymentMethodCatalog.NormalizeMonetaryAmount(request.Amount, paymentCurrency);
-            if (normalizedAmount <= 0m)
-                throw new ArgumentOutOfRangeException(nameof(request), "El monto del abono debe ser mayor a cero.");
+                var account = GetRequiredAccount(request.StoreCreditAccountId);
+                var paymentCurrency = string.IsNullOrWhiteSpace(account.CurrencyCode)
+                    ? ResolveActiveCurrency()
+                    : account.CurrencyCode;
+                var normalizedAmount = PaymentMethodCatalog.NormalizeMonetaryAmount(request.Amount, paymentCurrency);
+                if (normalizedAmount <= 0m)
+                    throw new ArgumentOutOfRangeException(nameof(request), "El monto del abono debe ser mayor a cero.");
 
-            var existingPayments = _creditRepository.GetPaymentsByAccountId(account.Id).ToList();
-            var reversedIds = GetReversedPaymentIds(existingPayments);
-            var now = DateTime.Now;
+                var existingPayments = _creditRepository.GetPaymentsByAccountId(account.Id).ToList();
+                var reversedIds = GetReversedPaymentIds(existingPayments);
+                var now = DateTime.Now;
 
-            EnsureNotDuplicatePayment(request, normalizedAmount, existingPayments, reversedIds, explicitOperationId, now);
+                EnsureNotDuplicatePayment(request, normalizedAmount, existingPayments, reversedIds, explicitOperationId, now);
 
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-            var previousBalance = account.RemainingBalance;
-            var previousStatus = account.Status;
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var previousBalance = account.RemainingBalance;
+                var previousStatus = account.Status;
 
-            var applied = account.ApplyPayment(normalizedAmount, request.OverpaymentHandling, now);
+                var applied = account.ApplyPayment(normalizedAmount, request.OverpaymentHandling, now);
 
-            var resolvedOperationId = explicitOperationId ?? $"OP-{Guid.NewGuid():N}";
-            var receiptCode = applied.SettledNow
-                ? BuildReceiptCode(account.Id, resolvedOperationId)
-                : string.Empty;
+                var resolvedOperationId = explicitOperationId ?? $"OP-{Guid.NewGuid():N}";
+                var receiptCode = applied.SettledNow
+                    ? BuildReceiptCode(account.Id, resolvedOperationId)
+                    : string.Empty;
 
-            var enrichedNotes = BuildPaymentNotes(request.Notes, applied, request.OverpaymentHandling);
-            var entryKind = applied.SettledNow
-                ? StoreCreditPaymentKind.Settlement
-                : StoreCreditPaymentKind.Installment;
+                var enrichedNotes = BuildPaymentNotes(request.Notes, applied, request.OverpaymentHandling);
+                var entryKind = applied.SettledNow
+                    ? StoreCreditPaymentKind.Settlement
+                    : StoreCreditPaymentKind.Installment;
 
-            var payment = new StoreCreditPayment(
-                storeCreditAccountId: account.Id,
-                amount: applied.AppliedAmount,
-                paymentMethod: request.PaymentMethod,
-                referenceCode: request.ReferenceCode,
-                notes: enrichedNotes,
-                receivedByGuid: actorGuid,
-                receivedByName: actorName,
-                date: now,
-                currencyCode: paymentCurrency,
-                entryKind: entryKind,
-                operationId: resolvedOperationId,
-                receiptCode: receiptCode,
-                tenderedAmount: normalizedAmount,
-                excessAmount: applied.ExcessAmount,
-                overpaymentMode: request.OverpaymentHandling);
+                var payment = new StoreCreditPayment(
+                    storeCreditAccountId: account.Id,
+                    amount: applied.AppliedAmount,
+                    paymentMethod: request.PaymentMethod,
+                    referenceCode: request.ReferenceCode,
+                    notes: enrichedNotes,
+                    receivedByGuid: actorGuid,
+                    receivedByName: actorName,
+                    date: now,
+                    currencyCode: paymentCurrency,
+                    entryKind: entryKind,
+                    operationId: resolvedOperationId,
+                    receiptCode: receiptCode,
+                    tenderedAmount: normalizedAmount,
+                    excessAmount: applied.ExcessAmount,
+                    overpaymentMode: request.OverpaymentHandling);
 
-            _creditRepository.AddPayment(payment);
-            _creditRepository.UpdateAccount(account);
+                _creditRepository.AddPayment(payment);
+                _creditRepository.UpdateAccount(account);
 
-            _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                transactionId: resolvedOperationId,
-                storeCreditAccountId: account.Id,
-                paymentId: payment.Id,
-                eventType: applied.SettledNow ? "Settlement" : "Payment",
-                occurredAt: now,
-                actorGuid: actorGuid,
-                actorName: actorName,
-                previousBalance: previousBalance,
-                newBalance: account.RemainingBalance,
-                amount: applied.AppliedAmount,
-                paymentMethod: request.PaymentMethod,
-                previousStatus: previousStatus,
-                newStatus: account.Status,
-                receiptReference: receiptCode,
-                notes: enrichedNotes,
-                currencyCode: paymentCurrency));
+                _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
+                    transactionId: resolvedOperationId,
+                    storeCreditAccountId: account.Id,
+                    paymentId: payment.Id,
+                    eventType: applied.SettledNow ? "Settlement" : "Payment",
+                    occurredAt: now,
+                    actorGuid: actorGuid,
+                    actorName: actorName,
+                    previousBalance: previousBalance,
+                    newBalance: account.RemainingBalance,
+                    amount: applied.AppliedAmount,
+                    paymentMethod: request.PaymentMethod,
+                    previousStatus: previousStatus,
+                    newStatus: account.Status,
+                    receiptReference: receiptCode,
+                    notes: enrichedNotes,
+                    currencyCode: paymentCurrency));
 
-            return ToPaymentDto(payment, isReversed: false);
-        });
+                return ToPaymentDto(payment, isReversed: false);
+            },
+            extractEntityInfo: dto => ("StoreCreditPayment", dto.Id));
     }
 
     /// <inheritdoc />
@@ -245,195 +315,245 @@ public class StoreCreditManager : IStoreCreditService
         if (string.IsNullOrWhiteSpace(request.Reason))
             throw new ArgumentException("Indique el motivo de la reversión del abono.", nameof(request));
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCancelStoreCredit, "revertir abonos de créditos propios");
-            var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
-                ? null
-                : request.OperationId.Trim();
-
-            if (explicitOperationId != null && _creditRepository.GetPaymentByOperationId(explicitOperationId) != null)
-                throw new InvalidOperationException("Esta reversión ya fue registrada anteriormente (operación duplicada).");
-
-            var account = GetRequiredAccount(request.StoreCreditAccountId);
-            if (account.Status == StoreCreditStatus.Cancelled)
-                throw new InvalidOperationException("No se pueden revertir abonos sobre un crédito anulado.");
-
-            var original = _creditRepository.GetPaymentById(request.PaymentId)
-                ?? throw new ArgumentException("El abono especificado no existe.", nameof(request));
-
-            if (original.StoreCreditAccountId != account.Id)
-                throw new ArgumentException("El abono especificado no pertenece a esta cuenta de crédito.", nameof(request));
-
-            if (original.Amount <= 0m || original.EntryKind is StoreCreditPaymentKind.Reversal or StoreCreditPaymentKind.Refund)
-                throw new InvalidOperationException("No se puede revertir un movimiento compensatorio o reembolso.");
-
-            if (_creditRepository.HasReversalForPayment(original.Id))
-                throw new InvalidOperationException("Este abono ya fue revertido anteriormente.");
-
-            var creditBalanceDelta = original.OverpaymentMode == OverpaymentHandlingMode.CreditBalance && original.ExcessAmount > 0m
-                ? -original.ExcessAmount
-                : 0m;
-
-            if (creditBalanceDelta < 0m && account.CustomerCreditBalance + creditBalanceDelta < 0m)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditPaymentReversal,
+            request.OperationId,
+            () => new
             {
-                throw new InvalidOperationException(
-                    "No se puede revertir este abono porque el saldo a favor generado por su excedente ya fue utilizado o devuelto.");
-            }
-
-            var currency = ResolveAccountCurrency(account);
-            StoreCreditAccount? sourceAccount = null;
-            if (original.SourceStoreCreditAccountId.HasValue)
+                request.StoreCreditAccountId,
+                request.PaymentId,
+                Reason = IdempotencyRequestHasher.PreservedTrim(request.Reason)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCancelStoreCredit, "revertir abonos de créditos propios"),
+            checkLegacyDuplicateBeforeMutation: key =>
             {
-                sourceAccount = GetRequiredAccount(original.SourceStoreCreditAccountId.Value);
-                if (sourceAccount.Status == StoreCreditStatus.Cancelled)
+                if (_creditRepository.GetPaymentByOperationId(key) != null
+                    || _creditRepository.GetAuditEntryByTransactionId(key) != null)
                 {
-                    throw new InvalidOperationException(
-                        $"No se puede revertir este abono porque la cuenta origen #CR-{sourceAccount.Id:0000} del saldo a favor está anulada.");
+                    throw new IdempotencyConflictException(
+                        "Esta reversión ya fue registrada antes de SQLite v30 sin snapshot recuperable.",
+                        IdempotencyOperationTypes.CreditPaymentReversal,
+                        key,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                }
+            },
+            executeMutation: () =>
+            {
+                var explicitOperationId = IdempotencyCoordinator.NormalizeKey(request.OperationId);
+
+                if (explicitOperationId != null && _creditRepository.GetPaymentByOperationId(explicitOperationId) != null)
+                {
+                    throw new IdempotencyConflictException(
+                        "Esta reversión ya fue registrada anteriormente (operación duplicada).",
+                        IdempotencyOperationTypes.CreditPaymentReversal,
+                        explicitOperationId,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
                 }
 
-                var sourceCurrency = ResolveAccountCurrency(sourceAccount);
-                if (!string.Equals(sourceCurrency, currency, StringComparison.OrdinalIgnoreCase))
+                var account = GetRequiredAccount(request.StoreCreditAccountId);
+                if (account.Status == StoreCreditStatus.Cancelled)
+                    throw new InvalidOperationException("No se pueden revertir abonos sobre un crédito anulado.");
+
+                var original = _creditRepository.GetPaymentById(request.PaymentId)
+                    ?? throw new ArgumentException("El abono especificado no existe.", nameof(request));
+
+                if (original.StoreCreditAccountId != account.Id)
+                    throw new ArgumentException("El abono especificado no pertenece a esta cuenta de crédito.", nameof(request));
+
+                if (original.Amount <= 0m || original.EntryKind is StoreCreditPaymentKind.Reversal or StoreCreditPaymentKind.Refund)
+                    throw new InvalidOperationException("No se puede revertir un movimiento compensatorio o reembolso.");
+
+                if (_creditRepository.HasReversalForPayment(original.Id))
+                    throw new InvalidOperationException("Este abono ya fue revertido anteriormente.");
+
+                var creditBalanceDelta = original.OverpaymentMode == OverpaymentHandlingMode.CreditBalance && original.ExcessAmount > 0m
+                    ? -original.ExcessAmount
+                    : 0m;
+
+                if (creditBalanceDelta < 0m && account.CustomerCreditBalance + creditBalanceDelta < 0m)
                 {
                     throw new InvalidOperationException(
-                        $"No se puede restaurar saldo a favor entre cuentas con monedas distintas ({currency} vs {sourceCurrency}).");
+                        "No se puede revertir este abono porque el saldo a favor generado por su excedente ya fue utilizado o devuelto.");
                 }
-            }
 
-            var now = DateTime.Now;
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-            var previousBalance = account.RemainingBalance;
-            var previousStatus = account.Status;
-            var resolvedOperationId = explicitOperationId ?? $"OP-REV-{Guid.NewGuid():N}";
+                var currency = ResolveAccountCurrency(account);
+                StoreCreditAccount? sourceAccount = null;
+                if (original.SourceStoreCreditAccountId.HasValue)
+                {
+                    sourceAccount = GetRequiredAccount(original.SourceStoreCreditAccountId.Value);
+                    if (sourceAccount.Status == StoreCreditStatus.Cancelled)
+                    {
+                        throw new InvalidOperationException(
+                            $"No se puede revertir este abono porque la cuenta origen #CR-{sourceAccount.Id:0000} del saldo a favor está anulada.");
+                    }
 
-            var reversal = StoreCreditPayment.CreateReversal(
-                originalPayment: original,
-                reason: request.Reason,
-                receivedByGuid: actorGuid,
-                receivedByName: actorName,
-                date: now,
-                operationId: resolvedOperationId);
+                    var sourceCurrency = ResolveAccountCurrency(sourceAccount);
+                    if (!string.Equals(sourceCurrency, currency, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException(
+                            $"No se puede restaurar saldo a favor entre cuentas con monedas distintas ({currency} vs {sourceCurrency}).");
+                    }
+                }
 
-            _creditRepository.AddPayment(reversal);
+                var now = DateTime.Now;
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var previousBalance = account.RemainingBalance;
+                var previousStatus = account.Status;
+                var resolvedOperationId = explicitOperationId ?? $"OP-REV-{Guid.NewGuid():N}";
 
-            // Recompute net paid strictly from the append-only payment ledger so balance stays reconciled.
-            var ledgerPayments = _creditRepository.GetPaymentsByAccountId(account.Id).ToList();
-            var recalculatedPaid = ledgerPayments.Sum(p => p.Amount);
+                var reversal = StoreCreditPayment.CreateReversal(
+                    originalPayment: original,
+                    reason: request.Reason,
+                    receivedByGuid: actorGuid,
+                    receivedByName: actorName,
+                    date: now,
+                    operationId: resolvedOperationId);
 
-            var reactivated = account.ApplyLedgerRecalculation(recalculatedPaid, creditBalanceDelta, now);
-            _creditRepository.UpdateAccount(account);
+                _creditRepository.AddPayment(reversal);
 
-            if (sourceAccount != null)
-            {
-                var prevSourceCredit = sourceAccount.CustomerCreditBalance;
-                sourceAccount.RestoreCustomerCreditBalance(original.Amount, now);
-                _creditRepository.UpdateAccount(sourceAccount);
+                // Recompute net paid strictly from the append-only payment ledger so balance stays reconciled.
+                var ledgerPayments = _creditRepository.GetPaymentsByAccountId(account.Id).ToList();
+                var recalculatedPaid = ledgerPayments.Sum(p => p.Amount);
+
+                var reactivated = account.ApplyLedgerRecalculation(recalculatedPaid, creditBalanceDelta, now);
+                _creditRepository.UpdateAccount(account);
+
+                if (sourceAccount != null)
+                {
+                    var prevSourceCredit = sourceAccount.CustomerCreditBalance;
+                    sourceAccount.RestoreCustomerCreditBalance(original.Amount, now);
+                    _creditRepository.UpdateAccount(sourceAccount);
+
+                    _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
+                        transactionId: $"{resolvedOperationId}-SRCREST",
+                        storeCreditAccountId: sourceAccount.Id,
+                        paymentId: reversal.Id,
+                        eventType: "CreditBalanceRestored",
+                        occurredAt: now,
+                        actorGuid: actorGuid,
+                        actorName: actorName,
+                        previousBalance: prevSourceCredit,
+                        newBalance: sourceAccount.CustomerCreditBalance,
+                        amount: original.Amount,
+                        paymentMethod: null,
+                        previousStatus: sourceAccount.Status,
+                        newStatus: sourceAccount.Status,
+                        receiptReference: $"#CR-{account.Id:0000}",
+                        notes: $"Saldo a favor restaurado por reversión de abono #{original.Id:0000} en #CR-{account.Id:0000}: {request.Reason.Trim()}",
+                        currencyCode: currency));
+                }
 
                 _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                    transactionId: $"{resolvedOperationId}-SRCREST",
-                    storeCreditAccountId: sourceAccount.Id,
+                    transactionId: resolvedOperationId,
+                    storeCreditAccountId: account.Id,
                     paymentId: reversal.Id,
-                    eventType: "CreditBalanceRestored",
+                    eventType: reactivated ? "Reactivation" : "Reversal",
                     occurredAt: now,
                     actorGuid: actorGuid,
                     actorName: actorName,
-                    previousBalance: prevSourceCredit,
-                    newBalance: sourceAccount.CustomerCreditBalance,
-                    amount: original.Amount,
-                    paymentMethod: null,
-                    previousStatus: sourceAccount.Status,
-                    newStatus: sourceAccount.Status,
-                    receiptReference: $"#CR-{account.Id:0000}",
-                    notes: $"Saldo a favor restaurado por reversión de abono #{original.Id:0000} en #CR-{account.Id:0000}: {request.Reason.Trim()}",
+                    previousBalance: previousBalance,
+                    newBalance: account.RemainingBalance,
+                    amount: reversal.Amount,
+                    paymentMethod: original.IsCreditBalanceTransfer ? null : original.PaymentMethod,
+                    previousStatus: previousStatus,
+                    newStatus: account.Status,
+                    receiptReference: reversal.ReferenceCode,
+                    notes: reversal.Notes,
                     currencyCode: currency));
-            }
 
-            _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                transactionId: resolvedOperationId,
-                storeCreditAccountId: account.Id,
-                paymentId: reversal.Id,
-                eventType: reactivated ? "Reactivation" : "Reversal",
-                occurredAt: now,
-                actorGuid: actorGuid,
-                actorName: actorName,
-                previousBalance: previousBalance,
-                newBalance: account.RemainingBalance,
-                amount: reversal.Amount,
-                paymentMethod: original.IsCreditBalanceTransfer ? null : original.PaymentMethod,
-                previousStatus: previousStatus,
-                newStatus: account.Status,
-                receiptReference: reversal.ReferenceCode,
-                notes: reversal.Notes,
-                currencyCode: currency));
-
-            return ToPaymentDto(reversal, isReversed: false);
-        });
+                return ToPaymentDto(reversal, isReversed: false);
+            },
+            extractEntityInfo: dto => ("StoreCreditPayment", dto.Id));
     }
 
     /// <inheritdoc />
-    public StoreCreditAccountDto CancelCredit(int accountId, string reason)
+    public StoreCreditAccountDto CancelCredit(int accountId, string reason) =>
+        CancelCredit(accountId, reason, operationId: null);
+
+    public StoreCreditAccountDto CancelCredit(int accountId, string reason, string? operationId)
     {
         RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCancelStoreCredit, "anular créditos propios");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCancelStoreCredit, "anular créditos propios");
-            var account = GetRequiredAccount(accountId);
-
-            if (account.DispatchId.HasValue)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditCancel,
+            operationId,
+            () => new
             {
-                var linkedDispatch = _dispatchRepository?.GetById(account.DispatchId.Value);
-                if (linkedDispatch == null || linkedDispatch.Status is not (DispatchStatus.Stopped or DispatchStatus.Returned))
+                AccountId = accountId,
+                Reason = IdempotencyRequestHasher.PreservedTrim(reason)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanCancelStoreCredit, "anular créditos propios"),
+            checkLegacyDuplicateBeforeMutation: key =>
+            {
+                if (_creditRepository.GetAuditEntryByTransactionId(key) != null)
                 {
-                    throw new InvalidOperationException(
-                        $"Este crédito está vinculado al envío #ENV-{account.DispatchId.Value:0000}. Detenga o registre la devolución desde el módulo Envíos para mantener sincronizados stock y cartera.");
+                    throw new IdempotencyConflictException(
+                        "Esta anulación ya fue registrada antes de SQLite v30 sin snapshot recuperable.",
+                        IdempotencyOperationTypes.CreditCancel,
+                        key,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
                 }
-            }
+            },
+            executeMutation: () =>
+            {
+                var explicitOperationId = IdempotencyCoordinator.NormalizeKey(operationId);
+                var account = GetRequiredAccount(accountId);
 
-            var previousBalance = account.RemainingBalance;
-            var previousStatus = account.Status;
-            var now = DateTime.Now;
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                if (account.DispatchId.HasValue)
+                {
+                    var linkedDispatch = _dispatchRepository?.GetById(account.DispatchId.Value);
+                    if (linkedDispatch == null || linkedDispatch.Status is not (DispatchStatus.Stopped or DispatchStatus.Returned))
+                    {
+                        throw new InvalidOperationException(
+                            $"Este crédito está vinculado al envío #ENV-{account.DispatchId.Value:0000}. Detenga o registre la devolución desde el módulo Envíos para mantener sincronizados stock y cartera.");
+                    }
+                }
 
-            account.Cancel(reason, now);
-            _creditRepository.UpdateAccount(account);
+                var previousBalance = account.RemainingBalance;
+                var previousStatus = account.Status;
+                var now = DateTime.Now;
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
 
-            var currency = string.IsNullOrWhiteSpace(account.CurrencyCode)
-                ? ResolveActiveCurrency()
-                : account.CurrencyCode;
+                account.Cancel(reason, now);
+                _creditRepository.UpdateAccount(account);
 
-            var restoredUnits = RestoreManualCreditStockOnCancellation(
-                account,
-                reason.Trim(),
-                now,
-                actorGuid,
-                actorName,
-                currency);
+                var currency = string.IsNullOrWhiteSpace(account.CurrencyCode)
+                    ? ResolveActiveCurrency()
+                    : account.CurrencyCode;
 
-            var cancellationNotes = restoredUnits > 0
-                ? $"Anulado: {reason.Trim()} · Stock reintegrado ({restoredUnits} u.)"
-                : $"Anulado: {reason.Trim()}";
+                var restoredUnits = RestoreManualCreditStockOnCancellation(
+                    account,
+                    reason.Trim(),
+                    now,
+                    actorGuid,
+                    actorName,
+                    currency);
 
-            _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                transactionId: $"OP-CAN-{Guid.NewGuid():N}",
-                storeCreditAccountId: account.Id,
-                paymentId: null,
-                eventType: "Cancellation",
-                occurredAt: now,
-                actorGuid: actorGuid,
-                actorName: actorName,
-                previousBalance: previousBalance,
-                newBalance: account.RemainingBalance,
-                amount: 0m,
-                paymentMethod: null,
-                previousStatus: previousStatus,
-                newStatus: account.Status,
-                receiptReference: $"#CR-{account.Id:0000}",
-                notes: cancellationNotes,
-                currencyCode: currency));
+                var cancellationNotes = restoredUnits > 0
+                    ? $"Anulado: {reason.Trim()} · Stock reintegrado ({restoredUnits} u.)"
+                    : $"Anulado: {reason.Trim()}";
 
-            return ToAccountDto(account);
-        });
+                _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
+                    transactionId: explicitOperationId ?? $"OP-CAN-{Guid.NewGuid():N}",
+                    storeCreditAccountId: account.Id,
+                    paymentId: null,
+                    eventType: "Cancellation",
+                    occurredAt: now,
+                    actorGuid: actorGuid,
+                    actorName: actorName,
+                    previousBalance: previousBalance,
+                    newBalance: account.RemainingBalance,
+                    amount: 0m,
+                    paymentMethod: null,
+                    previousStatus: previousStatus,
+                    newStatus: account.Status,
+                    receiptReference: $"#CR-{account.Id:0000}",
+                    notes: cancellationNotes,
+                    currencyCode: currency));
+
+                return ToAccountDto(account);
+            },
+            extractEntityInfo: dto => ("StoreCreditAccount", dto.Id));
     }
 
     private int RestoreManualCreditStockOnCancellation(
@@ -500,56 +620,83 @@ public class StoreCreditManager : IStoreCreditService
 
         ValidateInstallmentPaymentMethod(request.PaymentMethod, nameof(request), isRefund: true);
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "devolver saldo a favor de créditos propios");
-            var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
-                ? null
-                : request.OperationId.Trim();
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditBalanceRefund,
+            request.OperationId,
+            () => new
+            {
+                request.StoreCreditAccountId,
+                Amount = IdempotencyRequestHasher.ExactDecimal(request.Amount),
+                PaymentMethod = (int)request.PaymentMethod,
+                ReferenceCode = IdempotencyRequestHasher.PreservedTrim(request.ReferenceCode),
+                Notes = IdempotencyRequestHasher.PreservedTrim(request.Notes)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthenticated(_authService, "devolver saldo a favor de créditos propios"),
+            checkLegacyDuplicateBeforeMutation: key =>
+            {
+                if (_creditRepository.GetAuditEntryByTransactionId(key) != null)
+                {
+                    throw new IdempotencyConflictException(
+                        "Esta devolución de saldo a favor ya fue registrada antes de SQLite v30 sin snapshot recuperable.",
+                        IdempotencyOperationTypes.CreditBalanceRefund,
+                        key,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                }
+            },
+            executeMutation: () =>
+            {
+                var explicitOperationId = IdempotencyCoordinator.NormalizeKey(request.OperationId);
 
-            if (explicitOperationId != null && _creditRepository.GetAuditEntryByTransactionId(explicitOperationId) != null)
-                throw new InvalidOperationException("Esta devolución de saldo a favor ya fue registrada anteriormente.");
+                if (explicitOperationId != null && _creditRepository.GetAuditEntryByTransactionId(explicitOperationId) != null)
+                {
+                    throw new IdempotencyConflictException(
+                        "Esta devolución de saldo a favor ya fue registrada anteriormente.",
+                        IdempotencyOperationTypes.CreditBalanceRefund,
+                        explicitOperationId,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                }
 
-            var account = GetRequiredAccount(request.StoreCreditAccountId);
-            var currency = ResolveAccountCurrency(account);
-            var normalizedAmount = PaymentMethodCatalog.NormalizeMonetaryAmount(request.Amount, currency);
-            var previousCreditBalance = account.CustomerCreditBalance;
-            var now = DateTime.Now;
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var account = GetRequiredAccount(request.StoreCreditAccountId);
+                var currency = ResolveAccountCurrency(account);
+                var normalizedAmount = PaymentMethodCatalog.NormalizeMonetaryAmount(request.Amount, currency);
+                var previousCreditBalance = account.CustomerCreditBalance;
+                var now = DateTime.Now;
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
 
-            var noteParts = new List<string> { $"Devolución de saldo a favor ({PaymentMethodCatalog.GetLabel(request.PaymentMethod)})" };
-            if (request.PaymentMethod != PaymentMethodType.Cash && !string.IsNullOrWhiteSpace(request.ReferenceCode))
-                noteParts.Add($"Ref: {request.ReferenceCode.Trim()}");
-            if (!string.IsNullOrWhiteSpace(request.Notes))
-                noteParts.Add(request.Notes.Trim());
-            var refundNotes = string.Join(" · ", noteParts);
+                var noteParts = new List<string> { $"Devolución de saldo a favor ({PaymentMethodCatalog.GetLabel(request.PaymentMethod)})" };
+                if (request.PaymentMethod != PaymentMethodType.Cash && !string.IsNullOrWhiteSpace(request.ReferenceCode))
+                    noteParts.Add($"Ref: {request.ReferenceCode.Trim()}");
+                if (!string.IsNullOrWhiteSpace(request.Notes))
+                    noteParts.Add(request.Notes.Trim());
+                var refundNotes = string.Join(" · ", noteParts);
 
-            if (explicitOperationId == null)
-                EnsureNotDuplicateCreditBalanceRefund(account.Id, normalizedAmount, request.PaymentMethod, refundNotes, now);
+                if (explicitOperationId == null)
+                    EnsureNotDuplicateCreditBalanceRefund(account.Id, normalizedAmount, request.PaymentMethod, refundNotes, now);
 
-            account.ConsumeCustomerCreditBalance(normalizedAmount, now);
-            _creditRepository.UpdateAccount(account);
+                account.ConsumeCustomerCreditBalance(normalizedAmount, now);
+                _creditRepository.UpdateAccount(account);
 
-            _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                transactionId: explicitOperationId ?? $"OP-FAVREF-{Guid.NewGuid():N}",
-                storeCreditAccountId: account.Id,
-                paymentId: null,
-                eventType: "CreditBalanceRefund",
-                occurredAt: now,
-                actorGuid: actorGuid,
-                actorName: actorName,
-                previousBalance: previousCreditBalance,
-                newBalance: account.CustomerCreditBalance,
-                amount: -normalizedAmount,
-                paymentMethod: request.PaymentMethod,
-                previousStatus: account.Status,
-                newStatus: account.Status,
-                receiptReference: $"#FAV-{account.Id:0000}",
-                notes: refundNotes,
-                currencyCode: currency));
+                _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
+                    transactionId: explicitOperationId ?? $"OP-FAVREF-{Guid.NewGuid():N}",
+                    storeCreditAccountId: account.Id,
+                    paymentId: null,
+                    eventType: "CreditBalanceRefund",
+                    occurredAt: now,
+                    actorGuid: actorGuid,
+                    actorName: actorName,
+                    previousBalance: previousCreditBalance,
+                    newBalance: account.CustomerCreditBalance,
+                    amount: -normalizedAmount,
+                    paymentMethod: request.PaymentMethod,
+                    previousStatus: account.Status,
+                    newStatus: account.Status,
+                    receiptReference: $"#FAV-{account.Id:0000}",
+                    notes: refundNotes,
+                    currencyCode: currency));
 
-            return ToAccountDto(account);
-        });
+                return ToAccountDto(account);
+            },
+            extractEntityInfo: dto => ("StoreCreditAccount", dto.Id));
     }
 
     /// <inheritdoc />
@@ -564,132 +711,157 @@ public class StoreCreditManager : IStoreCreditService
         if (request.Amount <= 0m)
             throw new ArgumentOutOfRangeException(nameof(request), "El monto de saldo a favor a aplicar debe ser mayor a cero.");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "aplicar saldo a favor a otro crédito propio");
-            var explicitOperationId = string.IsNullOrWhiteSpace(request.OperationId)
-                ? null
-                : request.OperationId.Trim();
-
-            if (explicitOperationId != null
-                && (_creditRepository.GetPaymentByOperationId(explicitOperationId) != null
-                    || _creditRepository.GetAuditEntryByTransactionId(explicitOperationId) != null))
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CreditBalanceApply,
+            request.OperationId,
+            () => new
             {
-                throw new InvalidOperationException("Esta aplicación de saldo a favor ya fue registrada anteriormente.");
-            }
-
-            var source = GetRequiredAccount(request.SourceAccountId);
-            var target = GetRequiredAccount(request.TargetAccountId);
-
-            if (target.Status != StoreCreditStatus.Open)
-                throw new InvalidOperationException("Solo se puede aplicar saldo a favor sobre un crédito activo.");
-
-            if (!TryResolveCanonicalCustomerIdentity(source.CustomerDocument, out var sourceDocument)
-                || !TryResolveCanonicalCustomerIdentity(target.CustomerDocument, out var targetDocument)
-                || !string.Equals(sourceDocument, targetDocument, StringComparison.OrdinalIgnoreCase))
+                request.SourceAccountId,
+                request.TargetAccountId,
+                Amount = IdempotencyRequestHasher.ExactDecimal(request.Amount),
+                Notes = IdempotencyRequestHasher.PreservedTrim(request.Notes)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthenticated(_authService, "aplicar saldo a favor a otro crédito propio"),
+            checkLegacyDuplicateBeforeMutation: key =>
             {
-                throw new InvalidOperationException(
-                    "Solo se puede aplicar saldo a favor entre créditos del mismo cliente con documento de identidad válido y coincidente.");
-            }
-
-            var sourceCurrency = ResolveAccountCurrency(source);
-            var targetCurrency = ResolveAccountCurrency(target);
-            if (!string.Equals(sourceCurrency, targetCurrency, StringComparison.OrdinalIgnoreCase))
+                if (_creditRepository.GetPaymentByOperationId(key) != null
+                    || _creditRepository.GetAuditEntryByTransactionId(key) != null)
+                {
+                    throw new IdempotencyConflictException(
+                        "Esta aplicación de saldo a favor ya fue registrada antes de SQLite v30 sin snapshot recuperable.",
+                        IdempotencyOperationTypes.CreditBalanceApply,
+                        key,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                }
+            },
+            executeMutation: () =>
             {
-                throw new InvalidOperationException(
-                    $"No se puede aplicar saldo a favor entre créditos con monedas distintas ({sourceCurrency} vs {targetCurrency}).");
-            }
+                var explicitOperationId = IdempotencyCoordinator.NormalizeKey(request.OperationId);
 
-            var normalizedAmount = PaymentMethodCatalog.NormalizeMonetaryAmount(request.Amount, targetCurrency);
-            if (normalizedAmount <= 0m)
-                throw new ArgumentOutOfRangeException(nameof(request), "El monto de saldo a favor a aplicar debe ser mayor a cero.");
+                if (explicitOperationId != null
+                    && (_creditRepository.GetPaymentByOperationId(explicitOperationId) != null
+                        || _creditRepository.GetAuditEntryByTransactionId(explicitOperationId) != null))
+                {
+                    throw new IdempotencyConflictException(
+                        "Esta aplicación de saldo a favor ya fue registrada anteriormente.",
+                        IdempotencyOperationTypes.CreditBalanceApply,
+                        explicitOperationId,
+                        IdempotencyConflictReason.LegacyDuplicateWithoutSnapshot);
+                }
 
-            if (normalizedAmount > target.RemainingBalance)
-                throw new InvalidOperationException("El monto a aplicar no puede superar el saldo pendiente del crédito destino.");
+                var source = GetRequiredAccount(request.SourceAccountId);
+                var target = GetRequiredAccount(request.TargetAccountId);
 
-            var now = DateTime.Now;
-            if (explicitOperationId == null)
-                EnsureNotDuplicateCreditBalanceApplication(source.Id, target.Id, normalizedAmount, now);
+                if (target.Status != StoreCreditStatus.Open)
+                    throw new InvalidOperationException("Solo se puede aplicar saldo a favor sobre un crédito activo.");
 
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-            var prevSourceCredit = source.CustomerCreditBalance;
-            var prevTargetBalance = target.RemainingBalance;
-            var prevTargetStatus = target.Status;
+                if (!TryResolveCanonicalCustomerIdentity(source.CustomerDocument, out var sourceDocument)
+                    || !TryResolveCanonicalCustomerIdentity(target.CustomerDocument, out var targetDocument)
+                    || !string.Equals(sourceDocument, targetDocument, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        "Solo se puede aplicar saldo a favor entre créditos del mismo cliente con documento de identidad válido y coincidente.");
+                }
 
-            source.ConsumeCustomerCreditBalance(normalizedAmount, now);
-            var applied = target.ApplyPayment(normalizedAmount, OverpaymentHandlingMode.Reject, now);
+                var sourceCurrency = ResolveAccountCurrency(source);
+                var targetCurrency = ResolveAccountCurrency(target);
+                if (!string.Equals(sourceCurrency, targetCurrency, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"No se puede aplicar saldo a favor entre créditos con monedas distintas ({sourceCurrency} vs {targetCurrency}).");
+                }
 
-            var resolvedOpId = explicitOperationId ?? $"OP-FAVAPP-{Guid.NewGuid():N}";
-            var receiptCode = applied.SettledNow
-                ? BuildReceiptCode(target.Id, resolvedOpId)
-                : string.Empty;
+                var normalizedAmount = PaymentMethodCatalog.NormalizeMonetaryAmount(request.Amount, targetCurrency);
+                if (normalizedAmount <= 0m)
+                    throw new ArgumentOutOfRangeException(nameof(request), "El monto de saldo a favor a aplicar debe ser mayor a cero.");
 
-            var noteParts = new List<string> { $"Aplicado desde saldo a favor de #CR-{source.Id:0000}" };
-            if (!string.IsNullOrWhiteSpace(request.Notes))
-                noteParts.Add(request.Notes.Trim());
-            if (applied.SettledNow)
-                noteParts.Add("Liquidación total del crédito");
+                if (normalizedAmount > target.RemainingBalance)
+                    throw new InvalidOperationException("El monto a aplicar no puede superar el saldo pendiente del crédito destino.");
 
-            var payment = new StoreCreditPayment(
-                storeCreditAccountId: target.Id,
-                amount: applied.AppliedAmount,
-                paymentMethod: PaymentMethodType.Cash,
-                referenceCode: $"FAV-CR-{source.Id:0000}",
-                notes: string.Join(" · ", noteParts),
-                receivedByGuid: actorGuid,
-                receivedByName: actorName,
-                date: now,
-                currencyCode: targetCurrency,
-                entryKind: applied.SettledNow ? StoreCreditPaymentKind.Settlement : StoreCreditPaymentKind.Installment,
-                operationId: resolvedOpId,
-                receiptCode: receiptCode,
-                tenderedAmount: applied.AppliedAmount,
-                excessAmount: 0m,
-                overpaymentMode: OverpaymentHandlingMode.Reject,
-                sourceStoreCreditAccountId: source.Id);
+                var now = DateTime.Now;
+                if (explicitOperationId == null)
+                    EnsureNotDuplicateCreditBalanceApplication(source.Id, target.Id, normalizedAmount, now);
 
-            _creditRepository.AddPayment(payment);
-            _creditRepository.UpdateAccount(source);
-            _creditRepository.UpdateAccount(target);
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var prevSourceCredit = source.CustomerCreditBalance;
+                var prevTargetBalance = target.RemainingBalance;
+                var prevTargetStatus = target.Status;
 
-            _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                transactionId: $"{resolvedOpId}-SRC",
-                storeCreditAccountId: source.Id,
-                paymentId: payment.Id,
-                eventType: "CreditBalanceAppliedOut",
-                occurredAt: now,
-                actorGuid: actorGuid,
-                actorName: actorName,
-                previousBalance: prevSourceCredit,
-                newBalance: source.CustomerCreditBalance,
-                amount: -normalizedAmount,
-                paymentMethod: null,
-                previousStatus: source.Status,
-                newStatus: source.Status,
-                receiptReference: $"#CR-{target.Id:0000}",
-                notes: $"Saldo a favor aplicado al crédito #CR-{target.Id:0000} (abono #{payment.Id:0000})",
-                currencyCode: sourceCurrency));
+                source.ConsumeCustomerCreditBalance(normalizedAmount, now);
+                var applied = target.ApplyPayment(normalizedAmount, OverpaymentHandlingMode.Reject, now);
 
-            _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
-                transactionId: resolvedOpId,
-                storeCreditAccountId: target.Id,
-                paymentId: payment.Id,
-                eventType: applied.SettledNow ? "Settlement" : "Payment",
-                occurredAt: now,
-                actorGuid: actorGuid,
-                actorName: actorName,
-                previousBalance: prevTargetBalance,
-                newBalance: target.RemainingBalance,
-                amount: applied.AppliedAmount,
-                paymentMethod: null,
-                previousStatus: prevTargetStatus,
-                newStatus: target.Status,
-                receiptReference: receiptCode,
-                notes: payment.Notes,
-                currencyCode: targetCurrency));
+                var resolvedOpId = explicitOperationId ?? $"OP-FAVAPP-{Guid.NewGuid():N}";
+                var receiptCode = applied.SettledNow
+                    ? BuildReceiptCode(target.Id, resolvedOpId)
+                    : string.Empty;
 
-            return ToPaymentDto(payment, isReversed: false);
-        });
+                var noteParts = new List<string> { $"Aplicado desde saldo a favor de #CR-{source.Id:0000}" };
+                if (!string.IsNullOrWhiteSpace(request.Notes))
+                    noteParts.Add(request.Notes.Trim());
+                if (applied.SettledNow)
+                    noteParts.Add("Liquidación total del crédito");
+
+                var payment = new StoreCreditPayment(
+                    storeCreditAccountId: target.Id,
+                    amount: applied.AppliedAmount,
+                    paymentMethod: PaymentMethodType.Cash,
+                    referenceCode: $"FAV-CR-{source.Id:0000}",
+                    notes: string.Join(" · ", noteParts),
+                    receivedByGuid: actorGuid,
+                    receivedByName: actorName,
+                    date: now,
+                    currencyCode: targetCurrency,
+                    entryKind: applied.SettledNow ? StoreCreditPaymentKind.Settlement : StoreCreditPaymentKind.Installment,
+                    operationId: resolvedOpId,
+                    receiptCode: receiptCode,
+                    tenderedAmount: applied.AppliedAmount,
+                    excessAmount: 0m,
+                    overpaymentMode: OverpaymentHandlingMode.Reject,
+                    sourceStoreCreditAccountId: source.Id);
+
+                _creditRepository.AddPayment(payment);
+                _creditRepository.UpdateAccount(source);
+                _creditRepository.UpdateAccount(target);
+
+                _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
+                    transactionId: $"{resolvedOpId}-SRC",
+                    storeCreditAccountId: source.Id,
+                    paymentId: payment.Id,
+                    eventType: "CreditBalanceAppliedOut",
+                    occurredAt: now,
+                    actorGuid: actorGuid,
+                    actorName: actorName,
+                    previousBalance: prevSourceCredit,
+                    newBalance: source.CustomerCreditBalance,
+                    amount: -normalizedAmount,
+                    paymentMethod: null,
+                    previousStatus: source.Status,
+                    newStatus: source.Status,
+                    receiptReference: $"#CR-{target.Id:0000}",
+                    notes: $"Saldo a favor aplicado al crédito #CR-{target.Id:0000} (abono #{payment.Id:0000})",
+                    currencyCode: sourceCurrency));
+
+                _creditRepository.AddAuditEntry(new StoreCreditAuditEntry(
+                    transactionId: resolvedOpId,
+                    storeCreditAccountId: target.Id,
+                    paymentId: payment.Id,
+                    eventType: applied.SettledNow ? "Settlement" : "Payment",
+                    occurredAt: now,
+                    actorGuid: actorGuid,
+                    actorName: actorName,
+                    previousBalance: prevTargetBalance,
+                    newBalance: target.RemainingBalance,
+                    amount: applied.AppliedAmount,
+                    paymentMethod: null,
+                    previousStatus: prevTargetStatus,
+                    newStatus: target.Status,
+                    receiptReference: receiptCode,
+                    notes: payment.Notes,
+                    currencyCode: targetCurrency));
+
+                return ToPaymentDto(payment, isReversed: false);
+            },
+            extractEntityInfo: dto => ("StoreCreditPayment", dto.Id));
     }
 
     /// <inheritdoc />

@@ -13,6 +13,7 @@ public partial class StoreCreditsViewModel
 {
     private readonly List<CustomerCreditProfileDto> _allCustomerProfiles = new();
     private readonly List<CreditAuthorizationRequestDto> _allAuthorizationRequests = new();
+    private (string Signature, string Key)? _pendingGovernanceOp;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowAccountsSection))]
@@ -417,19 +418,30 @@ public partial class StoreCreditsViewModel
 
         try
         {
+            var opId = ResolveIntentOperationId(
+                ref _pendingGovernanceOp,
+                $"submit|{SelectedCustomerProfile.CustomerId}|{requestedLimit:G29}|{CustomerRequestJustification?.Trim()}");
             var req = _customerCreditService.SubmitAuthorizationRequest(new SubmitCreditAuthorizationRequest(
                 SelectedCustomerProfile.CustomerId,
                 requestedLimit,
-                CustomerRequestJustification));
+                CustomerRequestJustification ?? string.Empty,
+                OperationId: opId));
+
+            _pendingGovernanceOp = null;
 
             CustomerRequestLimitText = string.Empty;
             CustomerRequestJustification = string.Empty;
             LoadGovernanceData(selectCustomerId: SelectedCustomerProfile.CustomerId);
             SetSuccessStatus($"Solicitud {req.FolioCode} enviada al propietario por {req.RequestedLimitFormatted}.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingGovernanceOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la solicitud se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -449,10 +461,16 @@ public partial class StoreCreditsViewModel
 
         try
         {
+            var opId = ResolveIntentOperationId(
+                ref _pendingGovernanceOp,
+                $"limit|{SelectedCustomerProfile.CustomerId}|{newLimit:G29}|{OwnerLimitNotes?.Trim()}");
             var updated = _customerCreditService.OwnerSetCreditLimit(new OwnerSetCreditLimitCommand(
                 SelectedCustomerProfile.CustomerId,
                 newLimit,
-                OwnerLimitNotes));
+                OwnerLimitNotes ?? string.Empty,
+                OperationId: opId));
+
+            _pendingGovernanceOp = null;
 
             OwnerLimitAmountText = string.Empty;
             OwnerLimitNotes = string.Empty;
@@ -463,9 +481,14 @@ public partial class StoreCreditsViewModel
             else
                 SetSuccessStatus($"Cupo de {updated.FullName} actualizado a {updated.ApprovedLimitFormatted}.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingGovernanceOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si el ajuste de cupo se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -485,17 +508,28 @@ public partial class StoreCreditsViewModel
 
         try
         {
+            var opId = ResolveIntentOperationId(
+                ref _pendingGovernanceOp,
+                $"suspend|{SelectedCustomerProfile.CustomerId}|{OwnerSuspensionReason?.Trim()}");
             var updated = _customerCreditService.SuspendCreditLine(new SuspendCreditLineCommand(
                 SelectedCustomerProfile.CustomerId,
-                OwnerSuspensionReason));
+                OwnerSuspensionReason ?? string.Empty,
+                OperationId: opId));
+
+            _pendingGovernanceOp = null;
 
             OwnerSuspensionReason = string.Empty;
             LoadGovernanceData(selectCustomerId: updated.CustomerId);
             SetSuccessStatus($"Línea de crédito de {updated.FullName} suspendida de inmediato.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingGovernanceOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la suspensión de la línea se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -509,17 +543,28 @@ public partial class StoreCreditsViewModel
 
         try
         {
+            var opId = ResolveIntentOperationId(
+                ref _pendingGovernanceOp,
+                $"reactivate|{SelectedCustomerProfile.CustomerId}|{OwnerLimitNotes?.Trim()}");
             var updated = _customerCreditService.ReactivateCreditLine(new ReactivateCreditLineCommand(
                 SelectedCustomerProfile.CustomerId,
-                OwnerLimitNotes));
+                OwnerLimitNotes ?? string.Empty,
+                OperationId: opId));
+
+            _pendingGovernanceOp = null;
 
             OwnerLimitNotes = string.Empty;
             LoadGovernanceData(selectCustomerId: updated.CustomerId);
             SetSuccessStatus($"Línea de crédito de {updated.FullName} reactivada.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingGovernanceOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la reactivación de la línea se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -555,10 +600,16 @@ public partial class StoreCreditsViewModel
         try
         {
             var reqFolio = req.FolioCode;
+            var opId = ResolveIntentOperationId(
+                ref _pendingGovernanceOp,
+                $"approve|{req.Id}|{approvedLimit:G29}|{OwnerReviewNotes?.Trim()}");
             var updated = _customerCreditService.ApproveRequest(new ApproveCreditRequestCommand(
                 req.Id,
                 approvedLimit,
-                OwnerReviewNotes));
+                OwnerReviewNotes ?? string.Empty,
+                OperationId: opId));
+
+            _pendingGovernanceOp = null;
 
             OwnerApprovalLimitText = string.Empty;
             OwnerReviewNotes = string.Empty;
@@ -570,9 +621,14 @@ public partial class StoreCreditsViewModel
             else
                 SetSuccessStatus($"Solicitud {reqFolio} aprobada. Cupo activo de {updated.FullName}: {updated.ApprovedLimitFormatted}.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingGovernanceOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la aprobación se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -592,9 +648,15 @@ public partial class StoreCreditsViewModel
 
         try
         {
+            var opId = ResolveIntentOperationId(
+                ref _pendingGovernanceOp,
+                $"reject|{SelectedAuthorizationRequest.Id}|{OwnerReviewNotes?.Trim()}");
             var rejected = _customerCreditService.RejectRequest(new RejectCreditRequestCommand(
                 SelectedAuthorizationRequest.Id,
-                OwnerReviewNotes));
+                OwnerReviewNotes ?? string.Empty,
+                OperationId: opId));
+
+            _pendingGovernanceOp = null;
 
             OwnerApprovalLimitText = string.Empty;
             OwnerReviewNotes = string.Empty;
@@ -602,9 +664,14 @@ public partial class StoreCreditsViewModel
             CreditsChanged?.Invoke();
             SetSuccessStatus($"Solicitud {rejected.FolioCode} rechazada.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingGovernanceOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si el rechazo se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 

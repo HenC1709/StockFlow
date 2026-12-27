@@ -1,3 +1,4 @@
+using System.Globalization;
 using CommunityToolkit.Mvvm.Input;
 using TiendaBodegas.Application.DTOs;
 
@@ -5,6 +6,12 @@ namespace TiendaBodegas.UI.ViewModels;
 
 public partial class InventoryViewModel
 {
+    private readonly Dictionary<(int ProductId, int Delta), string> _uncertainQuickAdjustKeys = new();
+    private bool _isApplyingQuickAdjust;
+
+    /// <summary>Returns the preserved OperationId for an uncertain quick stock adjustment, if any.</summary>
+    public string? GetPendingQuickAdjustOperationId(int productId, int delta) =>
+        _uncertainQuickAdjustKeys.TryGetValue((productId, delta), out var key) ? key : null;
     [RelayCommand]
     public void CreateProduct()
     {
@@ -209,40 +216,48 @@ public partial class InventoryViewModel
     }
 
     [RelayCommand]
-    public void QuickIncreaseStock(ProductStockSummaryDto? item)
-    {
-        if (item == null)
-            return;
-
-        ClearStatus();
-        try
-        {
-            var modification = _inventoryService.AdjustStockQuick(item.ProductId, 1);
-            LoadData();
-            SetSuccessStatus($"Stock de \"{item.ProductName}\" actualizado a {modification.NewStock} u. (+1).");
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-        {
-            SetErrorStatus(ex.Message);
-        }
-    }
+    public void QuickIncreaseStock(ProductStockSummaryDto? item) =>
+        ApplyQuickStockAdjustment(item, 1);
 
     [RelayCommand]
-    public void QuickDecreaseStock(ProductStockSummaryDto? item)
+    public void QuickDecreaseStock(ProductStockSummaryDto? item) =>
+        ApplyQuickStockAdjustment(item, -1);
+
+    private void ApplyQuickStockAdjustment(ProductStockSummaryDto? item, int delta)
     {
-        if (item == null)
+        if (item == null || _isApplyingQuickAdjust)
             return;
 
         ClearStatus();
+        var intentKey = (item.ProductId, delta);
+        var operationId = _uncertainQuickAdjustKeys.TryGetValue(intentKey, out var existingKey)
+            ? existingKey
+            : Guid.NewGuid().ToString("N");
+
+        _isApplyingQuickAdjust = true;
         try
         {
-            var modification = _inventoryService.AdjustStockQuick(item.ProductId, -1);
+            var modification = _inventoryService.AdjustStockQuick(item.ProductId, delta, string.Empty, operationId);
+            _uncertainQuickAdjustKeys.Remove(intentKey);
             LoadData();
-            SetSuccessStatus($"Stock de \"{item.ProductName}\" actualizado a {modification.NewStock} u. (-1).");
+            var signedLabel = delta > 0 ? $"+{delta}" : delta.ToString(CultureInfo.InvariantCulture);
+            SetSuccessStatus($"Stock de \"{item.ProductName}\" actualizado a {modification.NewStock} u. ({signedLabel}).");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            // Known rollback: release any pending key so a later valid intent uses a fresh OperationId.
+            _uncertainQuickAdjustKeys.Remove(intentKey);
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            // Unknown outcome: keep the same OperationId across retries and reloads to avoid duplicate adjustments.
+            _uncertainQuickAdjustKeys[intentKey] = operationId;
+            SetErrorStatus("No se pudo confirmar si el ajuste de stock se aplicó. Reintente la acción para verificar o completar sin duplicar.");
+        }
+        finally
+        {
+            _isApplyingQuickAdjust = false;
         }
     }
 

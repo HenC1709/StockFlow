@@ -3,6 +3,7 @@ using TiendaBodegas.Application.DTOs;
 using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Application.Services;
@@ -23,6 +24,7 @@ public class InventoryManager : IInventoryService
     private readonly IMarketComboRepository? _marketComboRepository;
     private readonly IDispatchRepository? _dispatchRepository;
     private readonly ICustomerCreditService? _customerCreditService;
+    private readonly IdempotencyCoordinator _idempotency;
 
     /// <summary>
     /// Initializes a new instance of <see cref="InventoryManager"/>.
@@ -38,7 +40,8 @@ public class InventoryManager : IInventoryService
         IUnitOfWork? unitOfWork = null,
         IMarketComboRepository? marketComboRepository = null,
         IDispatchRepository? dispatchRepository = null,
-        ICustomerCreditService? customerCreditService = null)
+        ICustomerCreditService? customerCreditService = null,
+        IIdempotencyRepository? idempotencyRepository = null)
     {
         _movementRepository = movementRepository;
         _productRepository = productRepository;
@@ -51,271 +54,411 @@ public class InventoryManager : IInventoryService
         _marketComboRepository = marketComboRepository;
         _dispatchRepository = dispatchRepository;
         _customerCreditService = customerCreditService;
+        _idempotency = new IdempotencyCoordinator(idempotencyRepository, authService, unitOfWork);
     }
 
     /// <summary>
     /// Registers an entry or exit movement from a unified request object.
     /// </summary>
-    public void RegisterMovement(StockMovementRequest request)
+    public void RegisterMovement(StockMovementRequest request) =>
+        _ = RegisterMovementWithResult(request);
+
+    /// <summary>
+    /// Registers an entry or exit movement and returns its confirmed registration snapshot.
+    /// </summary>
+    public StockMovementRegistrationResultDto RegisterMovementWithResult(StockMovementRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        switch (request.MovementType)
+        return request.MovementType switch
         {
-            case MovementType.Entry:
-                RegisterEntry(request.ProductId, request.Quantity, request.Notes);
-                break;
-
-            case MovementType.Exit:
-                RegisterSaleExit(request);
-                break;
-
-            default:
-                throw new ArgumentOutOfRangeException(nameof(request), "El tipo de movimiento especificado no es válido.");
-        }
+            MovementType.Entry => RegisterEntryWithResult(request.ProductId, request.Quantity, request.Notes, request.OperationId),
+            MovementType.Exit => RegisterSaleExit(request),
+            _ => throw new ArgumentOutOfRangeException(nameof(request), "El tipo de movimiento especificado no es válido.")
+        };
     }
 
-    private void RegisterSaleExit(StockMovementRequest request)
+    private StockMovementRegistrationResultDto RegisterSaleExit(StockMovementRequest request)
     {
         RolePermissions.EnsureAuthenticated(_authService, "registrar ventas o salidas de inventario");
         ValidateQuantity(request.Quantity);
 
-        ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "registrar ventas o salidas de inventario");
-            var product = GetRequiredProduct(request.ProductId);
-
-            var availableStock = GetTotalStockByProduct(request.ProductId);
-            if (availableStock < request.Quantity)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.InventorySaleExit,
+            request.OperationId,
+            () => new
             {
-                throw new InvalidOperationException(
-                    $"Stock insuficiente. Disponible: {availableStock}, solicitado: {request.Quantity}.");
-            }
-
-            var settings = _settingsService?.GetSettings();
-            if (settings != null && !settings.IsPaymentMethodEnabled(request.PaymentMethod))
-            {
-                throw new InvalidOperationException(
-                    $"El medio de pago {PaymentMethodCatalog.GetLabel(request.PaymentMethod)} está desactivado en Ajustes.");
-            }
-
-            var reference = (request.PaymentReference ?? string.Empty).Trim();
-            if (PaymentMethodCatalog.RequiresApprovalReference(request.PaymentMethod) && string.IsNullOrWhiteSpace(reference))
-            {
-                throw new ArgumentException(
-                    $"En ventas por {PaymentMethodCatalog.GetLabel(request.PaymentMethod)}, el código de aprobación o referencia es obligatorio.",
-                    nameof(request));
-            }
-
-            var customerName = (request.CustomerName ?? string.Empty).Trim();
-            if (PaymentMethodCatalog.RequiresCustomerName(request.PaymentMethod) && string.IsNullOrWhiteSpace(customerName))
-            {
-                throw new ArgumentException(
-                    "Para registrar una venta a Crédito propio, indique el nombre del cliente.",
-                    nameof(request));
-            }
-
-            var activeCurrency = ResolveActiveCurrency();
-            var grossAmount = product.SalePrice * request.Quantity;
-            var validatedCreditDocument = string.Empty;
-            AuthorizedCreditValidationResult? authorizedCredit = null;
-            if (request.PaymentMethod == PaymentMethodType.StoreCredit)
-            {
-                validatedCreditDocument = CustomerDocumentId.Parse(request.CustomerDocument, nameof(request)).CanonicalValue;
-
-                if (grossAmount <= 0m)
-                {
-                    throw new InvalidOperationException(
-                        "No se puede registrar una venta a Crédito propio para un producto con precio de venta cero o negativo.");
-                }
-
-                InstallmentScheduleCatalog.Validate(request.CreditInstallmentCount, request.CreditInstallmentFrequency);
-
-                if (_customerCreditService != null)
-                {
-                    authorizedCredit = _customerCreditService.ValidateAndReserveForExternalCredit(
-                        validatedCreditDocument,
-                        grossAmount,
-                        request.CreditInstallmentCount,
-                        request.CreditInstallmentFrequency,
-                        activeCurrency,
-                        "InventoryMovement");
-                }
-            }
-
-            var commissionPercent = settings?.GetCommissionPercent(request.PaymentMethod) ?? 0m;
-            var feeMode = settings?.CreditFeeMode ?? CreditFeeMode.AddToCustomer;
-            var breakdown = PaymentMethodCatalog.CalculateFeeBreakdown(
-                grossAmount,
-                commissionPercent,
-                feeMode,
-                settings?.CurrencyCode);
-
-            var now = DateTime.Now;
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-            var newMovement = new StockMovement(
                 request.ProductId,
                 request.Quantity,
-                MovementType.Exit,
-                request.Notes ?? string.Empty,
-                now,
-                actorGuid,
-                actorName,
-                request.PaymentMethod,
-                reference,
-                customerName,
-                commissionPercent,
-                breakdown.FeeAmount,
-                breakdown.StoreNetAmount,
-                breakdown.AddedToCustomer,
-                unitPrice: product.SalePrice,
-                currencyCode: activeCurrency,
-                productSku: product.SKU);
-
-            _movementRepository.Add(newMovement);
-
-            if (request.PaymentMethod == PaymentMethodType.StoreCredit && _storeCreditRepository != null)
+                Notes = IdempotencyRequestHasher.PreservedTrim(request.Notes),
+                PaymentMethod = (int)request.PaymentMethod,
+                PaymentReference = IdempotencyRequestHasher.PreservedTrim(request.PaymentReference),
+                CustomerName = IdempotencyRequestHasher.PreservedTrim(request.CustomerName),
+                CustomerDocument = IdempotencyRequestHasher.PreservedTrim(request.CustomerDocument),
+                CustomerPhone = IdempotencyRequestHasher.PreservedTrim(request.CustomerPhone),
+                CreditDueDate = IdempotencyRequestHasher.ExactDateTime(request.CreditDueDate),
+                request.CreditInstallmentCount,
+                CreditInstallmentFrequency = (int)request.CreditInstallmentFrequency,
+                ExpectedUnitPrice = IdempotencyRequestHasher.ExactDecimal(request.ExpectedUnitPrice),
+                request.ExpectedProductVersion,
+                ExpectedCurrencyCode = IdempotencyRequestHasher.PreservedUpperTrim(request.ExpectedCurrencyCode)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthenticated(_authService, "registrar ventas o salidas de inventario"),
+            executeMutation: () =>
             {
-                var account = new StoreCreditAccount(
-                    customerName: authorizedCredit?.CustomerName ?? customerName,
-                    originalAmount: authorizedCredit?.TotalFinancedAmount ?? grossAmount,
-                    productSummary: $"{request.Quantity} x {product.Name}",
-                    movementId: newMovement.Id,
-                    dispatchId: null,
-                    customerDocument: authorizedCredit?.CanonicalDocument ?? validatedCreditDocument,
-                    customerPhone: !string.IsNullOrWhiteSpace(request.CustomerPhone)
-                        ? request.CustomerPhone
-                        : (authorizedCredit?.CustomerPhone ?? string.Empty),
-                    dueDate: null,
-                    notes: request.Notes ?? string.Empty,
-                    createdByGuid: actorGuid,
-                    createdByName: actorName,
-                    createdAt: now,
-                    currencyCode: activeCurrency,
-                    installmentCount: request.CreditInstallmentCount,
-                    installmentFrequency: request.CreditInstallmentFrequency,
-                    customerId: authorizedCredit?.CustomerId,
-                    subtotalAmount: authorizedCredit?.SubtotalAmount,
-                    financingPercent: authorizedCredit?.AppliedFinancingPercent ?? 0m,
-                    financingAmount: authorizedCredit?.FinancingAmount ?? 0m);
+                var product = GetRequiredProduct(request.ProductId);
+                var settings = _settingsService?.GetSettings();
+                var activeCurrency = ResolveActiveCurrency();
+                var isCombo = _marketComboRepository?.IsComboProduct(product.Id) == true;
+                ValidateProductCommercialPreconditions(
+                    product,
+                    isCombo,
+                    activeCurrency,
+                    request.ExpectedUnitPrice,
+                    request.ExpectedProductVersion,
+                    request.ExpectedCurrencyCode);
 
-                _storeCreditRepository.AddAccount(account);
-            }
-        });
+                var availableStock = GetTotalStockByProduct(request.ProductId);
+                if (availableStock < request.Quantity)
+                {
+                    throw new InvalidOperationException(
+                        $"Stock insuficiente. Disponible: {availableStock}, solicitado: {request.Quantity}.");
+                }
+
+                if (settings != null && !settings.IsPaymentMethodEnabled(request.PaymentMethod))
+                {
+                    throw new InvalidOperationException(
+                        $"El medio de pago {PaymentMethodCatalog.GetLabel(request.PaymentMethod)} está desactivado en Ajustes.");
+                }
+
+                var reference = (request.PaymentReference ?? string.Empty).Trim();
+                if (PaymentMethodCatalog.RequiresApprovalReference(request.PaymentMethod) && string.IsNullOrWhiteSpace(reference))
+                {
+                    throw new ArgumentException(
+                        $"En ventas por {PaymentMethodCatalog.GetLabel(request.PaymentMethod)}, el código de aprobación o referencia es obligatorio.",
+                        nameof(request));
+                }
+
+                var customerName = (request.CustomerName ?? string.Empty).Trim();
+                if (PaymentMethodCatalog.RequiresCustomerName(request.PaymentMethod) && string.IsNullOrWhiteSpace(customerName))
+                {
+                    throw new ArgumentException(
+                        "Para registrar una venta a Crédito propio, indique el nombre del cliente.",
+                        nameof(request));
+                }
+
+                // Authoritative catalog price only; expected price is strictly a concurrency precondition.
+                var grossAmount = product.SalePrice * request.Quantity;
+                var validatedCreditDocument = string.Empty;
+                AuthorizedCreditValidationResult? authorizedCredit = null;
+                if (request.PaymentMethod == PaymentMethodType.StoreCredit)
+                {
+                    validatedCreditDocument = CustomerDocumentId.Parse(request.CustomerDocument, nameof(request)).CanonicalValue;
+
+                    if (grossAmount <= 0m)
+                    {
+                        throw new InvalidOperationException(
+                            "No se puede registrar una venta a Crédito propio para un producto con precio de venta cero o negativo.");
+                    }
+
+                    InstallmentScheduleCatalog.Validate(request.CreditInstallmentCount, request.CreditInstallmentFrequency);
+
+                    if (_customerCreditService != null)
+                    {
+                        authorizedCredit = _customerCreditService.ValidateAndReserveForExternalCredit(
+                            validatedCreditDocument,
+                            grossAmount,
+                            request.CreditInstallmentCount,
+                            request.CreditInstallmentFrequency,
+                            activeCurrency,
+                            "InventoryMovement");
+                    }
+                }
+
+                var commissionPercent = settings?.GetCommissionPercent(request.PaymentMethod) ?? 0m;
+                var feeMode = settings?.CreditFeeMode ?? CreditFeeMode.AddToCustomer;
+                var breakdown = PaymentMethodCatalog.CalculateFeeBreakdown(
+                    grossAmount,
+                    commissionPercent,
+                    feeMode,
+                    settings?.CurrencyCode);
+
+                var now = DateTime.Now;
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var newMovement = new StockMovement(
+                    request.ProductId,
+                    request.Quantity,
+                    MovementType.Exit,
+                    request.Notes ?? string.Empty,
+                    now,
+                    actorGuid,
+                    actorName,
+                    request.PaymentMethod,
+                    reference,
+                    customerName,
+                    commissionPercent,
+                    breakdown.FeeAmount,
+                    breakdown.StoreNetAmount,
+                    breakdown.AddedToCustomer,
+                    unitPrice: product.SalePrice,
+                    currencyCode: activeCurrency,
+                    productSku: product.SKU);
+
+                _movementRepository.Add(newMovement);
+
+                int? createdCreditAccountId = null;
+                if (request.PaymentMethod == PaymentMethodType.StoreCredit && _storeCreditRepository != null)
+                {
+                    var account = new StoreCreditAccount(
+                        customerName: authorizedCredit?.CustomerName ?? customerName,
+                        originalAmount: authorizedCredit?.TotalFinancedAmount ?? grossAmount,
+                        productSummary: $"{request.Quantity} x {product.Name}",
+                        movementId: newMovement.Id,
+                        dispatchId: null,
+                        customerDocument: authorizedCredit?.CanonicalDocument ?? validatedCreditDocument,
+                        customerPhone: !string.IsNullOrWhiteSpace(request.CustomerPhone)
+                            ? request.CustomerPhone
+                            : (authorizedCredit?.CustomerPhone ?? string.Empty),
+                        dueDate: null,
+                        notes: request.Notes ?? string.Empty,
+                        createdByGuid: actorGuid,
+                        createdByName: actorName,
+                        createdAt: now,
+                        currencyCode: activeCurrency,
+                        installmentCount: request.CreditInstallmentCount,
+                        installmentFrequency: request.CreditInstallmentFrequency,
+                        customerId: authorizedCredit?.CustomerId,
+                        subtotalAmount: authorizedCredit?.SubtotalAmount,
+                        financingPercent: authorizedCredit?.AppliedFinancingPercent ?? 0m,
+                        financingAmount: authorizedCredit?.FinancingAmount ?? 0m);
+
+                    _storeCreditRepository.AddAccount(account);
+                    createdCreditAccountId = account.Id;
+                }
+
+                var totalAmount = breakdown.AddedToCustomer ? grossAmount + breakdown.FeeAmount : grossAmount;
+                return new StockMovementRegistrationResultDto(
+                    MovementId: newMovement.Id,
+                    ProductId: product.Id,
+                    ProductSku: product.SKU,
+                    ProductName: product.Name,
+                    MovementType: MovementType.Exit,
+                    Quantity: request.Quantity,
+                    UnitPrice: product.SalePrice,
+                    TotalAmount: totalAmount,
+                    NetAmount: breakdown.StoreNetAmount,
+                    PaymentMethod: request.PaymentMethod,
+                    CurrencyCode: activeCurrency,
+                    Date: now,
+                    StoreCreditAccountId: createdCreditAccountId);
+            },
+            extractEntityInfo: dto => ("StockMovement", dto.MovementId));
     }
 
     /// <summary>
     /// Registers a positive stock entry for a valid product attributed to the active user GUID when signed in.
     /// </summary>
-    public void RegisterEntry(int productId, int quantity, string notes)
+    public void RegisterEntry(int productId, int quantity, string notes) =>
+        _ = RegisterEntryWithResult(productId, quantity, notes, operationId: null);
+
+    public StockMovementRegistrationResultDto RegisterEntryWithResult(
+        int productId,
+        int quantity,
+        string notes,
+        string? operationId = null)
     {
         RolePermissions.EnsureAuthenticated(_authService, "registrar entradas de inventario");
-        RegisterEntryInternal(productId, quantity, notes, MovementOriginType.Standard, requireNoPriorMovements: false);
+        return RegisterEntryInternal(
+            productId,
+            quantity,
+            notes,
+            MovementOriginType.Standard,
+            requireNoPriorMovements: false,
+            IdempotencyOperationTypes.InventoryEntry,
+            operationId);
     }
 
     /// <summary>
     /// Registers the initial stock entry for a newly created product with no prior movements.
     /// </summary>
-    public void RegisterInitialStock(int productId, int quantity, string notes = "Stock inicial")
+    public void RegisterInitialStock(int productId, int quantity, string notes = "Stock inicial") =>
+        _ = RegisterInitialStockWithResult(productId, quantity, notes, operationId: null);
+
+    public StockMovementRegistrationResultDto RegisterInitialStockWithResult(
+        int productId,
+        int quantity,
+        string notes = "Stock inicial",
+        string? operationId = null)
     {
         RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "registrar el stock inicial de un producto");
         var normalizedNotes = string.IsNullOrWhiteSpace(notes) ? "Stock inicial" : notes.Trim();
-        RegisterEntryInternal(productId, quantity, normalizedNotes, MovementOriginType.InitialStock, requireNoPriorMovements: true);
+        return RegisterEntryInternal(
+            productId,
+            quantity,
+            normalizedNotes,
+            MovementOriginType.InitialStock,
+            requireNoPriorMovements: true,
+            IdempotencyOperationTypes.InventoryInitialStock,
+            operationId);
     }
 
-    private void RegisterEntryInternal(
+    private StockMovementRegistrationResultDto RegisterEntryInternal(
         int productId,
         int quantity,
         string notes,
         MovementOriginType originType,
-        bool requireNoPriorMovements)
+        bool requireNoPriorMovements,
+        string operationType,
+        string? operationId)
     {
         ValidateQuantity(quantity);
 
-        ExecuteInTransaction(() =>
-        {
-            if (requireNoPriorMovements)
-                RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "registrar el stock inicial de un producto");
-            else
-                RolePermissions.EnsureAuthenticated(_authService, "registrar entradas de inventario");
-
-            var product = GetRequiredProduct(productId);
-            if (requireNoPriorMovements && _movementRepository.GetByProductId(productId).Any())
+        return _idempotency.Execute(
+            operationType,
+            operationId,
+            () => new
             {
-                throw new InvalidOperationException(
-                    "El stock inicial solo puede registrarse en productos sin movimientos previos.");
-            }
-
-            var now = DateTime.Now;
-            var activeCurrency = ResolveActiveCurrency();
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-
-            if (originType == MovementOriginType.Standard
-                && TryGetComboComponents(productId, out var comboComponents))
+                ProductId = productId,
+                Quantity = quantity,
+                Notes = IdempotencyRequestHasher.PreservedTrim(notes),
+                OriginType = (int)originType
+            },
+            authorizeInTransaction: () =>
             {
-                DeductComboComponentsForAdditionalAssembly(
-                    product,
-                    comboComponents,
+                if (requireNoPriorMovements)
+                    RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "registrar el stock inicial de un producto");
+                else
+                    RolePermissions.EnsureAuthenticated(_authService, "registrar entradas de inventario");
+            },
+            executeMutation: () =>
+            {
+                var product = GetRequiredProduct(productId);
+                if (requireNoPriorMovements && _movementRepository.GetByProductId(productId).Any())
+                {
+                    throw new InvalidOperationException(
+                        "El stock inicial solo puede registrarse en productos sin movimientos previos.");
+                }
+
+                var now = DateTime.Now;
+                var activeCurrency = ResolveActiveCurrency();
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+
+                if (originType == MovementOriginType.Standard
+                    && TryGetComboComponents(productId, out var comboComponents))
+                {
+                    DeductComboComponentsForAdditionalAssembly(
+                        product,
+                        comboComponents,
+                        quantity,
+                        activeCurrency,
+                        now,
+                        actorGuid,
+                        actorName);
+                }
+
+                var newMovement = new StockMovement(
+                    productId,
                     quantity,
-                    activeCurrency,
+                    MovementType.Entry,
+                    notes ?? string.Empty,
                     now,
                     actorGuid,
-                    actorName);
-            }
+                    actorName,
+                    unitPrice: product.PurchasePrice,
+                    currencyCode: activeCurrency,
+                    productSku: product.SKU,
+                    originType: originType);
 
-            var newMovement = new StockMovement(
-                productId,
-                quantity,
-                MovementType.Entry,
-                notes ?? string.Empty,
-                now,
-                actorGuid,
-                actorName,
-                unitPrice: product.PurchasePrice,
-                currencyCode: activeCurrency,
-                productSku: product.SKU,
-                originType: originType);
+                _movementRepository.Add(newMovement);
 
-            _movementRepository.Add(newMovement);
-        });
+                var totalCost = product.PurchasePrice * quantity;
+                return new StockMovementRegistrationResultDto(
+                    MovementId: newMovement.Id,
+                    ProductId: product.Id,
+                    ProductSku: product.SKU,
+                    ProductName: product.Name,
+                    MovementType: MovementType.Entry,
+                    Quantity: quantity,
+                    UnitPrice: product.PurchasePrice,
+                    TotalAmount: totalCost,
+                    NetAmount: totalCost,
+                    PaymentMethod: PaymentMethodType.Cash,
+                    CurrencyCode: activeCurrency,
+                    Date: now);
+            },
+            extractEntityInfo: dto => ("StockMovement", dto.MovementId));
     }
 
     /// <summary>
     /// Registers a positive stock exit for a valid product after verifying sufficient available stock,
     /// attributed to the active user GUID when signed in.
     /// </summary>
-    public void RegisterExit(int productId, int quantity, string notes)
+    public void RegisterExit(int productId, int quantity, string notes) =>
+        _ = RegisterExitWithResult(productId, quantity, notes, operationId: null);
+
+    public StockMovementRegistrationResultDto RegisterExitWithResult(
+        int productId,
+        int quantity,
+        string notes,
+        string? operationId = null)
     {
         RolePermissions.EnsureAuthenticated(_authService, "registrar salidas de inventario");
         ValidateQuantity(quantity);
 
-        ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "registrar salidas de inventario");
-            var product = GetRequiredProduct(productId);
-
-            var availableStock = GetTotalStockByProduct(productId);
-            if (availableStock < quantity)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.InventoryExit,
+            operationId,
+            () => new
             {
-                throw new InvalidOperationException(
-                    $"Stock insuficiente. Disponible: {availableStock}, solicitado: {quantity}.");
-            }
+                ProductId = productId,
+                Quantity = quantity,
+                Notes = IdempotencyRequestHasher.PreservedTrim(notes)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthenticated(_authService, "registrar salidas de inventario"),
+            executeMutation: () =>
+            {
+                var product = GetRequiredProduct(productId);
 
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-            var newMovement = new StockMovement(
-                productId,
-                quantity,
-                MovementType.Exit,
-                notes ?? string.Empty,
-                DateTime.Now,
-                actorGuid,
-                actorName,
-                unitPrice: product.SalePrice,
-                currencyCode: ResolveActiveCurrency(),
-                productSku: product.SKU);
+                var availableStock = GetTotalStockByProduct(productId);
+                if (availableStock < quantity)
+                {
+                    throw new InvalidOperationException(
+                        $"Stock insuficiente. Disponible: {availableStock}, solicitado: {quantity}.");
+                }
 
-            _movementRepository.Add(newMovement);
-        });
+                var now = DateTime.Now;
+                var activeCurrency = ResolveActiveCurrency();
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var newMovement = new StockMovement(
+                    productId,
+                    quantity,
+                    MovementType.Exit,
+                    notes ?? string.Empty,
+                    now,
+                    actorGuid,
+                    actorName,
+                    unitPrice: product.SalePrice,
+                    currencyCode: activeCurrency,
+                    productSku: product.SKU);
+
+                _movementRepository.Add(newMovement);
+
+                var totalAmount = product.SalePrice * quantity;
+                return new StockMovementRegistrationResultDto(
+                    MovementId: newMovement.Id,
+                    ProductId: product.Id,
+                    ProductSku: product.SKU,
+                    ProductName: product.Name,
+                    MovementType: MovementType.Exit,
+                    Quantity: quantity,
+                    UnitPrice: product.SalePrice,
+                    TotalAmount: totalAmount,
+                    NetAmount: totalAmount,
+                    PaymentMethod: PaymentMethodType.Cash,
+                    CurrencyCode: activeCurrency,
+                    Date: now);
+            },
+            extractEntityInfo: dto => ("StockMovement", dto.MovementId));
     }
 
     /// <summary>
@@ -493,7 +636,8 @@ public class InventoryManager : IInventoryService
                 isOutOfStock,
                 isLowStock,
                 statusLabel,
-                IsMarketCombo: comboProductIds?.Contains(product.Id) == true);
+                IsMarketCombo: comboProductIds?.Contains(product.Id) == true,
+                ProductVersion: product.Version);
         })
         .OrderBy(p => p.ProductName, StringComparer.OrdinalIgnoreCase)
         .ToList();
@@ -787,114 +931,127 @@ public class InventoryManager : IInventoryService
     /// Applies a signed quick stock adjustment (+N or -N) without editing product catalog metadata
     /// and persists an auditable modification entry.
     /// </summary>
-    public ProductModificationDto AdjustStockQuick(int productId, int quantityDelta, string notes = "")
+    public ProductModificationDto AdjustStockQuick(int productId, int quantityDelta, string notes = "") =>
+        AdjustStockQuick(productId, quantityDelta, notes, operationId: null);
+
+    public ProductModificationDto AdjustStockQuick(int productId, int quantityDelta, string notes, string? operationId)
     {
         RolePermissions.EnsureAuthenticated(_authService, "realizar ajustes rápidos de stock");
 
         if (quantityDelta == 0)
             throw new ArgumentOutOfRangeException(nameof(quantityDelta), "La cantidad de ajuste debe ser distinta de cero.");
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthenticated(_authService, "realizar ajustes rápidos de stock");
-            var product = GetRequiredProduct(productId);
-            var previousStock = GetTotalStockByProduct(productId);
-            var cleanNotes = (notes ?? string.Empty).Trim();
-
-            var now = DateTime.Now;
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-            var activeCurrency = ResolveActiveCurrency();
-            var isCombo = TryGetComboComponents(productId, out var comboComponents);
-
-            if (quantityDelta > 0)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.InventoryQuickAdjust,
+            operationId,
+            () => new
             {
-                if (isCombo)
+                ProductId = productId,
+                QuantityDelta = quantityDelta,
+                Notes = IdempotencyRequestHasher.PreservedTrim(notes)
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthenticated(_authService, "realizar ajustes rápidos de stock"),
+            executeMutation: () =>
+            {
+                var product = GetRequiredProduct(productId);
+                var previousStock = GetTotalStockByProduct(productId);
+                var cleanNotes = (notes ?? string.Empty).Trim();
+
+                var now = DateTime.Now;
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var activeCurrency = ResolveActiveCurrency();
+                var isCombo = TryGetComboComponents(productId, out var comboComponents);
+
+                if (quantityDelta > 0)
                 {
-                    DeductComboComponentsForAdditionalAssembly(
-                        product,
-                        comboComponents,
+                    if (isCombo)
+                    {
+                        DeductComboComponentsForAdditionalAssembly(
+                            product,
+                            comboComponents,
+                            quantityDelta,
+                            activeCurrency,
+                            now,
+                            actorGuid,
+                            actorName);
+                    }
+
+                    var movementNote = string.IsNullOrEmpty(cleanNotes)
+                        ? "Suma rápida desde inventario"
+                        : $"Suma rápida: {cleanNotes}";
+                    _movementRepository.Add(new StockMovement(
+                        productId,
                         quantityDelta,
-                        activeCurrency,
+                        MovementType.Entry,
+                        movementNote,
                         now,
                         actorGuid,
-                        actorName);
+                        actorName,
+                        unitPrice: product.PurchasePrice,
+                        currencyCode: activeCurrency,
+                        productSku: product.SKU,
+                        originType: MovementOriginType.QuickAdjustment));
                 }
-
-                var movementNote = string.IsNullOrEmpty(cleanNotes)
-                    ? "Suma rápida desde inventario"
-                    : $"Suma rápida: {cleanNotes}";
-                _movementRepository.Add(new StockMovement(
-                    productId,
-                    quantityDelta,
-                    MovementType.Entry,
-                    movementNote,
-                    now,
-                    actorGuid,
-                    actorName,
-                    unitPrice: product.PurchasePrice,
-                    currencyCode: activeCurrency,
-                    productSku: product.SKU,
-                    originType: MovementOriginType.QuickAdjustment));
-            }
-            else
-            {
-                var reduction = -quantityDelta;
-                if (previousStock < reduction)
+                else
                 {
-                    throw new InvalidOperationException(
-                        $"Stock insuficiente. Disponible: {previousStock}, solicitado: {reduction}.");
-                }
+                    var reduction = -quantityDelta;
+                    if (previousStock < reduction)
+                    {
+                        throw new InvalidOperationException(
+                            $"Stock insuficiente. Disponible: {previousStock}, solicitado: {reduction}.");
+                    }
 
-                if (isCombo)
-                {
-                    RestoreComboComponentsForDisassembly(
-                        product,
-                        comboComponents,
+                    if (isCombo)
+                    {
+                        RestoreComboComponentsForDisassembly(
+                            product,
+                            comboComponents,
+                            reduction,
+                            activeCurrency,
+                            now,
+                            actorGuid,
+                            actorName);
+                    }
+
+                    var movementNote = string.IsNullOrEmpty(cleanNotes)
+                        ? "Reducción rápida desde inventario"
+                        : $"Reducción rápida: {cleanNotes}";
+                    _movementRepository.Add(new StockMovement(
+                        productId,
                         reduction,
-                        activeCurrency,
+                        MovementType.Exit,
+                        movementNote,
                         now,
                         actorGuid,
-                        actorName);
+                        actorName,
+                        unitPrice: product.SalePrice,
+                        currencyCode: activeCurrency,
+                        productSku: product.SKU,
+                        originType: MovementOriginType.QuickAdjustment));
                 }
 
-                var movementNote = string.IsNullOrEmpty(cleanNotes)
-                    ? "Reducción rápida desde inventario"
-                    : $"Reducción rápida: {cleanNotes}";
-                _movementRepository.Add(new StockMovement(
-                    productId,
-                    reduction,
-                    MovementType.Exit,
-                    movementNote,
-                    now,
-                    actorGuid,
+                var newStock = previousStock + quantityDelta;
+                var actionType = quantityDelta > 0 ? "Suma rápida" : "Reducción rápida";
+                var detailNotes = string.IsNullOrEmpty(cleanNotes)
+                    ? (quantityDelta > 0 ? "Incremento directo desde fila de inventario" : "Reducción directa desde fila de inventario")
+                    : cleanNotes;
+
+                var record = new ProductModification(
+                    product.Id,
+                    product.SKU,
+                    product.Name,
+                    actionType,
+                    quantityDelta,
+                    previousStock,
+                    newStock,
                     actorName,
-                    unitPrice: product.SalePrice,
-                    currencyCode: activeCurrency,
-                    productSku: product.SKU,
-                    originType: MovementOriginType.QuickAdjustment));
-            }
+                    detailNotes,
+                    performedByGuid: actorGuid);
 
-            var newStock = previousStock + quantityDelta;
-            var actionType = quantityDelta > 0 ? "Suma rápida" : "Reducción rápida";
-            var detailNotes = string.IsNullOrEmpty(cleanNotes)
-                ? (quantityDelta > 0 ? "Incremento directo desde fila de inventario" : "Reducción directa desde fila de inventario")
-                : cleanNotes;
-
-            var record = new ProductModification(
-                product.Id,
-                product.SKU,
-                product.Name,
-                actionType,
-                quantityDelta,
-                previousStock,
-                newStock,
-                actorName,
-                detailNotes,
-                performedByGuid: actorGuid);
-
-            _modificationRepository?.Add(record);
-            return ToModificationDto(record);
-        });
+                _modificationRepository?.Add(record);
+                return ToModificationDto(record);
+            },
+            extractEntityInfo: dto => ("ProductModification", dto.Id > 0 ? dto.Id : null));
     }
 
     /// <summary>
@@ -931,146 +1088,164 @@ public class InventoryManager : IInventoryService
 
         var category = string.IsNullOrWhiteSpace(request.Category) ? "Combos" : request.Category.Trim();
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "crear combos de mercado");
-            var aggregatedComponents = request.Components
-                .GroupBy(c => c.ProductId)
-                .Select(g => (ProductId: g.Key, QuantityPerCombo: g.Sum(x => x.QuantityPerCombo)))
-                .ToList();
-
-            var resolvedLines = new List<(Product Product, int QuantityPerCombo, int RequiredTotal, int AvailableStock)>(aggregatedComponents.Count);
-            foreach (var (productId, qtyPerCombo) in aggregatedComponents)
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.InventoryComboAssemble,
+            request.OperationId,
+            () => new
             {
-                var component = _productRepository.GetById(productId)
-                    ?? throw new ArgumentException($"El producto componente Id={productId} no existe.", nameof(request));
+                Name = comboName,
+                Sku = IdempotencyRequestHasher.PreservedTrim(request.Sku),
+                Category = category,
+                SalePrice = IdempotencyRequestHasher.ExactDecimal(request.SalePrice),
+                request.ComboQuantity,
+                request.MinStock,
+                Components = request.Components
+                    .OrderBy(c => c.ProductId)
+                    .ThenBy(c => c.QuantityPerCombo)
+                    .Select(c => new { c.ProductId, c.QuantityPerCombo })
+                    .ToArray()
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "crear combos de mercado"),
+            executeMutation: () =>
+            {
+                var aggregatedComponents = request.Components
+                    .GroupBy(c => c.ProductId)
+                    .Select(g => (ProductId: g.Key, QuantityPerCombo: g.Sum(x => x.QuantityPerCombo)))
+                    .ToList();
 
-                if (_marketComboRepository != null && _marketComboRepository.IsComboProduct(component.Id))
+                var resolvedLines = new List<(Product Product, int QuantityPerCombo, int RequiredTotal, int AvailableStock)>(aggregatedComponents.Count);
+                foreach (var (productId, qtyPerCombo) in aggregatedComponents)
                 {
-                    throw new InvalidOperationException(
-                        $"\"{component.Name}\" ya es un combo de mercado y no puede usarse como componente de otro combo.");
+                    var component = _productRepository.GetById(productId)
+                        ?? throw new ArgumentException($"El producto componente Id={productId} no existe.", nameof(request));
+
+                    if (_marketComboRepository != null && _marketComboRepository.IsComboProduct(component.Id))
+                    {
+                        throw new InvalidOperationException(
+                            $"\"{component.Name}\" ya es un combo de mercado y no puede usarse como componente de otro combo.");
+                    }
+
+                    var requiredTotal = checked(qtyPerCombo * request.ComboQuantity);
+                    var available = _movementRepository.GetStockSumByProductId(component.Id);
+                    if (available < requiredTotal)
+                    {
+                        throw new InvalidOperationException(
+                            $"Stock insuficiente para \"{component.Name}\". Disponible: {available}, requerido para {request.ComboQuantity} combo(s): {requiredTotal}.");
+                    }
+
+                    resolvedLines.Add((component, qtyPerCombo, requiredTotal, available));
                 }
 
-                var requiredTotal = checked(qtyPerCombo * request.ComboQuantity);
-                var available = _movementRepository.GetStockSumByProductId(component.Id);
-                if (available < requiredTotal)
+                var sku = string.IsNullOrWhiteSpace(request.Sku)
+                    ? GenerateUniqueComboSku(comboName, resolvedLines)
+                    : request.Sku.Trim();
+
+                if (_productRepository.GetBySku(sku) != null)
+                    throw new InvalidOperationException($"Ya existe un producto registrado con el SKU '{sku}'.");
+
+                var activeCurrency = ResolveActiveCurrency();
+                var normalizedSalePrice = PaymentMethodCatalog.NormalizeMonetaryAmount(request.SalePrice, activeCurrency);
+                var rawPurchasePrice = resolvedLines.Sum(l => l.Product.PurchasePrice * l.QuantityPerCombo);
+                var normalizedPurchasePrice = PaymentMethodCatalog.NormalizeMonetaryAmount(rawPurchasePrice, activeCurrency);
+
+                var comboProduct = new Product(
+                    comboName,
+                    sku,
+                    category,
+                    supplierId: null,
+                    purchasePrice: normalizedPurchasePrice,
+                    salePrice: normalizedSalePrice,
+                    minStock: request.MinStock);
+                _productRepository.Add(comboProduct);
+
+                _marketComboRepository?.ReplaceComponents(
+                    comboProduct.Id,
+                    resolvedLines.Select(l => new MarketComboComponent(comboProduct.Id, l.Product.Id, l.QuantityPerCombo)));
+
+                var now = DateTime.Now;
+                var (actorGuid, actorName) = ResolveCurrentActorIdentity();
+                var deductions = new List<MarketComboDeductionDto>(resolvedLines.Count);
+
+                foreach (var line in resolvedLines)
                 {
-                    throw new InvalidOperationException(
-                        $"Stock insuficiente para \"{component.Name}\". Disponible: {available}, requerido para {request.ComboQuantity} combo(s): {requiredTotal}.");
+                    var exitNote = $"Descuento por armado de {request.ComboQuantity}x {comboName} ({sku})";
+                    _movementRepository.Add(new StockMovement(
+                        line.Product.Id,
+                        line.RequiredTotal,
+                        MovementType.Exit,
+                        exitNote,
+                        now,
+                        actorGuid,
+                        actorName,
+                        unitPrice: line.Product.PurchasePrice,
+                        currencyCode: activeCurrency,
+                        productSku: line.Product.SKU,
+                        originType: MovementOriginType.QuickAdjustment));
+
+                    var remaining = line.AvailableStock - line.RequiredTotal;
+                    _modificationRepository?.Add(new ProductModification(
+                        line.Product.Id,
+                        line.Product.SKU,
+                        line.Product.Name,
+                        "Armado de combo",
+                        -line.RequiredTotal,
+                        line.AvailableStock,
+                        remaining,
+                        actorName,
+                        exitNote,
+                        now,
+                        actorGuid));
+
+                    deductions.Add(new MarketComboDeductionDto(
+                        line.Product.Id,
+                        line.Product.SKU,
+                        line.Product.Name,
+                        line.RequiredTotal,
+                        line.AvailableStock,
+                        remaining));
                 }
 
-                resolvedLines.Add((component, qtyPerCombo, requiredTotal, available));
-            }
+                var componentsSummary = string.Join(
+                    " + ",
+                    resolvedLines.Select(l => $"{l.QuantityPerCombo}x {l.Product.Name}"));
+                var entryNote = $"Armado de combo {comboName} ({sku}): {componentsSummary}";
 
-            var sku = string.IsNullOrWhiteSpace(request.Sku)
-                ? GenerateUniqueComboSku(comboName, resolvedLines)
-                : request.Sku.Trim();
-
-            if (_productRepository.GetBySku(sku) != null)
-                throw new InvalidOperationException($"Ya existe un producto registrado con el SKU '{sku}'.");
-
-            var activeCurrency = ResolveActiveCurrency();
-            var normalizedSalePrice = PaymentMethodCatalog.NormalizeMonetaryAmount(request.SalePrice, activeCurrency);
-            var rawPurchasePrice = resolvedLines.Sum(l => l.Product.PurchasePrice * l.QuantityPerCombo);
-            var normalizedPurchasePrice = PaymentMethodCatalog.NormalizeMonetaryAmount(rawPurchasePrice, activeCurrency);
-
-            var comboProduct = new Product(
-                comboName,
-                sku,
-                category,
-                supplierId: null,
-                purchasePrice: normalizedPurchasePrice,
-                salePrice: normalizedSalePrice,
-                minStock: request.MinStock);
-            _productRepository.Add(comboProduct);
-
-            _marketComboRepository?.ReplaceComponents(
-                comboProduct.Id,
-                resolvedLines.Select(l => new MarketComboComponent(comboProduct.Id, l.Product.Id, l.QuantityPerCombo)));
-
-            var now = DateTime.Now;
-            var (actorGuid, actorName) = ResolveCurrentActorIdentity();
-            var deductions = new List<MarketComboDeductionDto>(resolvedLines.Count);
-
-            foreach (var line in resolvedLines)
-            {
-                var exitNote = $"Descuento por armado de {request.ComboQuantity}x {comboName} ({sku})";
                 _movementRepository.Add(new StockMovement(
-                    line.Product.Id,
-                    line.RequiredTotal,
-                    MovementType.Exit,
-                    exitNote,
+                    comboProduct.Id,
+                    request.ComboQuantity,
+                    MovementType.Entry,
+                    entryNote,
                     now,
                     actorGuid,
                     actorName,
-                    unitPrice: line.Product.PurchasePrice,
+                    unitPrice: normalizedPurchasePrice,
                     currencyCode: activeCurrency,
-                    productSku: line.Product.SKU,
+                    productSku: comboProduct.SKU,
                     originType: MovementOriginType.QuickAdjustment));
 
-                var remaining = line.AvailableStock - line.RequiredTotal;
                 _modificationRepository?.Add(new ProductModification(
-                    line.Product.Id,
-                    line.Product.SKU,
-                    line.Product.Name,
+                    comboProduct.Id,
+                    comboProduct.SKU,
+                    comboProduct.Name,
                     "Armado de combo",
-                    -line.RequiredTotal,
-                    line.AvailableStock,
-                    remaining,
+                    request.ComboQuantity,
+                    0,
+                    request.ComboQuantity,
                     actorName,
-                    exitNote,
+                    entryNote,
                     now,
                     actorGuid));
 
-                deductions.Add(new MarketComboDeductionDto(
-                    line.Product.Id,
-                    line.Product.SKU,
-                    line.Product.Name,
-                    line.RequiredTotal,
-                    line.AvailableStock,
-                    remaining));
-            }
-
-            var componentsSummary = string.Join(
-                " + ",
-                resolvedLines.Select(l => $"{l.QuantityPerCombo}x {l.Product.Name}"));
-            var entryNote = $"Armado de combo {comboName} ({sku}): {componentsSummary}";
-
-            _movementRepository.Add(new StockMovement(
-                comboProduct.Id,
-                request.ComboQuantity,
-                MovementType.Entry,
-                entryNote,
-                now,
-                actorGuid,
-                actorName,
-                unitPrice: normalizedPurchasePrice,
-                currencyCode: activeCurrency,
-                productSku: comboProduct.SKU,
-                originType: MovementOriginType.QuickAdjustment));
-
-            _modificationRepository?.Add(new ProductModification(
-                comboProduct.Id,
-                comboProduct.SKU,
-                comboProduct.Name,
-                "Armado de combo",
-                request.ComboQuantity,
-                0,
-                request.ComboQuantity,
-                actorName,
-                entryNote,
-                now,
-                actorGuid));
-
-            return new AssembleMarketComboResultDto(
-                comboProduct.Id,
-                comboProduct.SKU,
-                comboProduct.Name,
-                normalizedPurchasePrice,
-                normalizedSalePrice,
-                request.ComboQuantity,
-                deductions);
-        });
+                return new AssembleMarketComboResultDto(
+                    comboProduct.Id,
+                    comboProduct.SKU,
+                    comboProduct.Name,
+                    normalizedPurchasePrice,
+                    normalizedSalePrice,
+                    request.ComboQuantity,
+                    deductions);
+            },
+            extractEntityInfo: dto => ("Product", dto.ComboProductId));
     }
 
     /// <summary>
@@ -1135,7 +1310,8 @@ public class InventoryManager : IInventoryService
             comboProduct.MinStock,
             currentComboStock,
             maxAdditional,
-            componentDetails);
+            componentDetails,
+            ProductVersion: comboProduct.Version);
     }
 
     /// <summary>
@@ -1185,11 +1361,40 @@ public class InventoryManager : IInventoryService
 
         var category = string.IsNullOrWhiteSpace(request.Category) ? "Combos" : request.Category.Trim();
 
-        return ExecuteInTransaction(() =>
-        {
-            RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "editar combos de mercado");
-            var existingProduct = GetRequiredProduct(request.ComboProductId);
-            var oldComponents = _marketComboRepository.GetByComboProductId(existingProduct.Id);
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.InventoryComboUpdate,
+            request.OperationId,
+            () => new
+            {
+                request.ComboProductId,
+                Name = comboName,
+                Sku = comboSku,
+                Category = category,
+                SalePrice = IdempotencyRequestHasher.ExactDecimal(request.SalePrice),
+                request.TargetComboStock,
+                request.MinStock,
+                request.ExpectedVersion,
+                Components = request.Components
+                    .OrderBy(c => c.ProductId)
+                    .ThenBy(c => c.QuantityPerCombo)
+                    .Select(c => new { c.ProductId, c.QuantityPerCombo })
+                    .ToArray()
+            },
+            authorizeInTransaction: () => RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageCatalog, "editar combos de mercado"),
+            executeMutation: () =>
+            {
+                var existingProduct = GetRequiredProduct(request.ComboProductId);
+                if (request.ExpectedVersion.HasValue && existingProduct.Version != request.ExpectedVersion.Value)
+                {
+                    throw new ConcurrencyConflictException(
+                        $"El combo '{existingProduct.Name}' fue modificado por otra operación simultánea. Actualice el catálogo e intente nuevamente.",
+                        entityType: "MarketCombo",
+                        entityId: existingProduct.Id.ToString(CultureInfo.InvariantCulture),
+                        expectedVersion: request.ExpectedVersion.Value,
+                        currentVersion: existingProduct.Version);
+                }
+
+                var oldComponents = _marketComboRepository.GetByComboProductId(existingProduct.Id);
             if (oldComponents.Count == 0)
             {
                 throw new InvalidOperationException(
@@ -1415,7 +1620,63 @@ public class InventoryManager : IInventoryService
                 previousComboStock,
                 request.TargetComboStock,
                 changes);
-        });
+            },
+            extractEntityInfo: dto => ("Product", dto.ComboProductId));
+    }
+
+    private static void ValidateProductCommercialPreconditions(
+        Product product,
+        bool isCombo,
+        string activeCurrency,
+        decimal? expectedUnitPrice,
+        int? expectedProductVersion,
+        string? expectedCurrencyCode)
+    {
+        if (!string.IsNullOrWhiteSpace(expectedCurrencyCode)
+            && !string.Equals(expectedCurrencyCode.Trim(), activeCurrency, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new StaleCommercialDataException(
+                $"La moneda activa de la tienda cambió ({expectedCurrencyCode.Trim().ToUpperInvariant()} a {activeCurrency}). Actualice los datos antes de confirmar.",
+                expectedCurrencyCode: expectedCurrencyCode.Trim().ToUpperInvariant(),
+                currentCurrencyCode: activeCurrency,
+                entityType: isCombo ? "MarketCombo" : "Product",
+                entityId: product.Id.ToString(CultureInfo.InvariantCulture));
+        }
+
+        var versionMismatch = expectedProductVersion.HasValue && product.Version != expectedProductVersion.Value;
+        var priceMismatch = false;
+        if (expectedUnitPrice.HasValue)
+        {
+            var normalizedExpected = PaymentMethodCatalog.NormalizeMonetaryAmount(expectedUnitPrice.Value, activeCurrency);
+            var normalizedCurrent = PaymentMethodCatalog.NormalizeMonetaryAmount(product.SalePrice, activeCurrency);
+            priceMismatch = normalizedExpected != normalizedCurrent;
+        }
+
+        if (!versionMismatch && !priceMismatch)
+            return;
+
+        var detail = new StaleCommercialItemDetail(
+            ProductId: product.Id,
+            ProductName: product.Name,
+            IsCombo: isCombo,
+            ExpectedUnitPrice: expectedUnitPrice,
+            CurrentUnitPrice: product.SalePrice,
+            ExpectedVersion: expectedProductVersion,
+            CurrentVersion: product.Version);
+
+        var message = priceMismatch
+            ? $"El precio de '{product.Name}' cambió en el catálogo ({CurrencyFormatter.Format(expectedUnitPrice!.Value, activeCurrency)} a {CurrencyFormatter.Format(product.SalePrice, activeCurrency)}). Actualice la vista y confirme nuevamente."
+            : (isCombo
+                ? $"El combo '{product.Name}' cambió su composición o precio en el catálogo. Actualice la vista y confirme nuevamente."
+                : $"El producto '{product.Name}' cambió en el catálogo. Actualice la vista y confirme nuevamente.");
+
+        throw new StaleCommercialDataException(
+            message,
+            changedItems: [detail],
+            entityType: isCombo ? "MarketCombo" : "Product",
+            entityId: product.Id.ToString(CultureInfo.InvariantCulture),
+            expectedVersion: expectedProductVersion,
+            currentVersion: product.Version);
     }
 
     private bool TryGetComboComponents(int productId, out IReadOnlyList<MarketComboComponent> components)

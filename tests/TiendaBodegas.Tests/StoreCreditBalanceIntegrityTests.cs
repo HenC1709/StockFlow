@@ -333,7 +333,7 @@ public class StoreCreditBalanceIntegrityTests : IDisposable
         snapshotA.ConsumeCustomerCreditBalance(5m);
         creditRepo.UpdateAccount(snapshotA);
         snapshotB.ConsumeCustomerCreditBalance(5m);
-        Assert.Throws<InvalidOperationException>(() => creditRepo.UpdateAccount(snapshotB));
+        Assert.Throws<TiendaBodegas.Domain.Exceptions.ConcurrencyConflictException>(() => creditRepo.UpdateAccount(snapshotB));
 
         // 4. Atomic rollback on ApplyCustomerCreditBalanceToCredit when target persistence fails.
         var sourceBalanceBeforeRollback = creditRepo.GetAccountById(source.Id)!.CustomerCreditBalance;

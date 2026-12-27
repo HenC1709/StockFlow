@@ -38,6 +38,12 @@ public class Product
     [JsonPropertyName("StockMinimo")]
     public int MinStock { get; private set; }
 
+    [JsonInclude]
+    public int Version { get; private set; } = 1;
+
+    [JsonIgnore]
+    public int ExpectedVersion { get; private set; } = 1;
+
     /// <summary>
     /// Backward-compatibility property for deserializing legacy JSON records containing the <c>Precio</c> field.
     /// </summary>
@@ -94,6 +100,21 @@ public class Product
     }
 
     /// <summary>
+    /// Hydrates the persisted optimistic concurrency token when loading from storage.
+    /// </summary>
+    public void SetPersistedVersion(int version)
+    {
+        var normalized = Math.Max(1, version);
+        Version = normalized;
+        ExpectedVersion = normalized;
+    }
+
+    /// <summary>
+    /// Synchronizes the expected version token after a successful versioned update.
+    /// </summary>
+    public void SyncPersistedVersion() => ExpectedVersion = Version;
+
+    /// <summary>
     /// Updates the editable product fields while preserving its identity.
     /// </summary>
     public void Update(
@@ -112,6 +133,7 @@ public class Product
         PurchasePrice = purchasePrice;
         SalePrice = salePrice;
         MinStock = minStock;
+        Version = ExpectedVersion + 1;
     }
 
     /// <summary>
@@ -131,5 +153,6 @@ public class Product
 
         var convertedSalePrice = Math.Round(SalePrice * exchangeRate, decimalPlaces, MidpointRounding.AwayFromZero);
         SalePrice = SalePrice > 0m && convertedSalePrice == 0m ? minPositivePrice : convertedSalePrice;
+        Version = ExpectedVersion + 1;
     }
 }

@@ -40,6 +40,17 @@ public partial class DispatchesViewModel : ObservableObject
     private readonly IQrImageReader? _qrImageReader;
     private readonly List<DispatchOrderDto> _allDispatches = new();
     private bool _isUpdatingFilters;
+    private (string Signature, string Key)? _pendingActionOp;
+
+    private string ResolveActionOperationId(string signature)
+    {
+        if (_pendingActionOp is { } current && string.Equals(current.Signature, signature, StringComparison.Ordinal))
+            return current.Key;
+
+        var key = Guid.NewGuid().ToString("N");
+        _pendingActionOp = (signature, key);
+        return key;
+    }
 
     [ObservableProperty]
     private string _searchText = string.Empty;
@@ -577,15 +588,22 @@ public partial class DispatchesViewModel : ObservableObject
 
         try
         {
-            var updated = _dispatchService.RegisterDispatchCollection(dispatch.Id);
+            var opId = ResolveActionOperationId($"collect|{dispatch.Id}");
+            var updated = _dispatchService.RegisterDispatchCollection(dispatch.Id, null, null, opId);
+            _pendingActionOp = null;
             LoadData();
             SelectedDispatch = Dispatches.FirstOrDefault(d => d.Id == updated.Id) ?? SelectedDispatch;
             DispatchesChanged?.Invoke();
             SetSuccessStatus($"Cobro de {updated.FolioCode} confirmado ({updated.EffectiveCollectedPaymentMethodLabel}).");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingActionOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si el cobro se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -627,15 +645,22 @@ public partial class DispatchesViewModel : ObservableObject
 
         try
         {
-            var updated = _dispatchService.RegisterDispatchRefund(dispatch.Id, selectedMethod.Value);
+            var opId = ResolveActionOperationId($"refund|{dispatch.Id}|{(int)selectedMethod.Value}");
+            var updated = _dispatchService.RegisterDispatchRefund(dispatch.Id, selectedMethod.Value, null, opId);
+            _pendingActionOp = null;
             LoadData();
             SelectedDispatch = Dispatches.FirstOrDefault(d => d.Id == updated.Id) ?? SelectedDispatch;
             DispatchesChanged?.Invoke();
             SetSuccessStatus($"Reembolso de {updated.FolioCode} confirmado ({updated.RefundedPaymentMethodLabel}).");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingActionOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si el reembolso se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -649,16 +674,23 @@ public partial class DispatchesViewModel : ObservableObject
         ClearStatus();
         try
         {
-            var updated = _dispatchService.ApproveDispatch(SelectedDispatch.Id, ReviewReasonText);
+            var opId = ResolveActionOperationId($"approve|{SelectedDispatch.Id}|{ReviewReasonText?.Trim()}");
+            var updated = _dispatchService.ApproveDispatch(SelectedDispatch.Id, ReviewReasonText ?? string.Empty, opId);
+            _pendingActionOp = null;
             ReviewReasonText = string.Empty;
             LoadData();
             SelectedDispatch = Dispatches.FirstOrDefault(d => d.Id == updated.Id) ?? SelectedDispatch;
             DispatchesChanged?.Invoke();
             SetSuccessStatus($"Envío {updated.FolioCode} aceptado. Ya puede imprimir el ticket de envío 80 mm.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingActionOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la aprobación del envío se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -705,16 +737,23 @@ public partial class DispatchesViewModel : ObservableObject
         ClearStatus();
         try
         {
-            var updated = _dispatchService.MarkDispatched(SelectedDispatch.Id, ReviewReasonText);
+            var opId = ResolveActionOperationId($"dispatch|{SelectedDispatch.Id}|{ReviewReasonText?.Trim()}");
+            var updated = _dispatchService.MarkDispatched(SelectedDispatch.Id, ReviewReasonText ?? string.Empty, opId);
+            _pendingActionOp = null;
             ReviewReasonText = string.Empty;
             LoadData();
             SelectedDispatch = Dispatches.FirstOrDefault(d => d.Id == updated.Id) ?? SelectedDispatch;
             DispatchesChanged?.Invoke();
             SetSuccessStatus($"Envío {updated.FolioCode} marcado como enviado.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingActionOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si el despacho se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -751,7 +790,9 @@ public partial class DispatchesViewModel : ObservableObject
 
         try
         {
-            var updated = _dispatchService.StopDispatch(SelectedDispatch.Id, reason);
+            var opId = ResolveActionOperationId($"stop|{SelectedDispatch.Id}|{reason}");
+            var updated = _dispatchService.StopDispatch(SelectedDispatch.Id, reason, opId);
+            _pendingActionOp = null;
             ReviewReasonText = string.Empty;
             IsCodIncidentReasonVisible = false;
             LoadData();
@@ -759,9 +800,14 @@ public partial class DispatchesViewModel : ObservableObject
             DispatchesChanged?.Invoke();
             SetSuccessStatus($"Envío {updated.FolioCode} detenido. Se reintegraron {updated.Quantity} u. al stock.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingActionOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la detención del envío se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -798,7 +844,9 @@ public partial class DispatchesViewModel : ObservableObject
 
         try
         {
-            var updated = _dispatchService.ReturnDispatch(SelectedDispatch.Id, reason);
+            var opId = ResolveActionOperationId($"return|{SelectedDispatch.Id}|{reason}");
+            var updated = _dispatchService.ReturnDispatch(SelectedDispatch.Id, reason, opId);
+            _pendingActionOp = null;
             ReviewReasonText = string.Empty;
             IsCodIncidentReasonVisible = false;
             LoadData();
@@ -806,9 +854,14 @@ public partial class DispatchesViewModel : ObservableObject
             DispatchesChanged?.Invoke();
             SetSuccessStatus($"Devolución de {updated.FolioCode} registrada. Se reintegraron {updated.Quantity} u. al stock.");
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingActionOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la devolución del envío se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 

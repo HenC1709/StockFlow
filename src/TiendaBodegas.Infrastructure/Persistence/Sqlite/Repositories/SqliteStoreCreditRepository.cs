@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Data.Sqlite;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Infrastructure.Persistence.Sqlite.Repositories;
@@ -251,7 +252,13 @@ public class SqliteStoreCreditRepository : IStoreCreditRepository
 
         var rowsAffected = command.ExecuteNonQuery();
         if (rowsAffected == 0)
-            throw new InvalidOperationException("El crédito fue modificado por otra operación simultánea. Recargue la vista e intente nuevamente.");
+        {
+            throw new ConcurrencyConflictException(
+                "El crédito fue modificado por otra operación simultánea. Recargue la vista e intente nuevamente.",
+                entityType: "StoreCreditAccount",
+                entityId: account.Id.ToString(CultureInfo.InvariantCulture),
+                expectedVersion: account.ExpectedVersion);
+        }
 
         account.SyncPersistedVersion();
     }

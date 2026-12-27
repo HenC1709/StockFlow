@@ -25,6 +25,17 @@ public interface ICatalogService
         decimal salePrice,
         int minStock = 0);
 
+    Product CreateProduct(
+        string name,
+        string sku,
+        string category,
+        int? supplierId,
+        decimal purchasePrice,
+        decimal salePrice,
+        int minStock,
+        string? operationId) =>
+        CreateProduct(name, sku, category, supplierId, purchasePrice, salePrice, minStock);
+
     /// <summary>
     /// Validates and updates an existing product's fields.
     /// </summary>
@@ -37,6 +48,18 @@ public interface ICatalogService
         decimal purchasePrice,
         decimal salePrice,
         int minStock = 0);
+
+    void UpdateProduct(
+        int id,
+        string name,
+        string sku,
+        string category,
+        int? supplierId,
+        decimal purchasePrice,
+        decimal salePrice,
+        int minStock,
+        int? expectedVersion) =>
+        UpdateProduct(id, name, sku, category, supplierId, purchasePrice, salePrice, minStock);
 
     /// <summary>
     /// Deletes a product if it has no associated stock movements.
@@ -62,6 +85,15 @@ public interface ICatalogService
         string mainCategory,
         SupplierStatus status = SupplierStatus.Active,
         string code = "");
+
+    Supplier CreateSupplier(
+        string name,
+        string contact,
+        string mainCategory,
+        SupplierStatus status,
+        string code,
+        string? operationId) =>
+        CreateSupplier(name, contact, mainCategory, status, code);
 
     /// <summary>
     /// Validates and updates an existing supplier's fields.

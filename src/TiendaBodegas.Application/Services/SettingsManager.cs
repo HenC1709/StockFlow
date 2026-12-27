@@ -4,6 +4,7 @@ using TiendaBodegas.Application.DTOs;
 using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Application.Services;
@@ -98,14 +99,8 @@ public class SettingsManager : ISettingsService
         var settings = ExecuteInTransaction(() =>
         {
             _authService?.EnsureActiveSessionUser();
-            var current = _settingsRepository.Get();
-            current.Update(
-                current.BusinessName,
-                current.CurrencyCode,
-                current.DefaultLowStockThreshold,
-                themeMode.Trim());
-            _settingsRepository.Save(current);
-            return current;
+            _settingsRepository.SaveThemeMode(themeMode.Trim());
+            return _settingsRepository.Get();
         });
 
         SettingsChanged?.Invoke(settings);
@@ -126,7 +121,34 @@ public class SettingsManager : ISettingsService
         string? enabledPaymentMethods = null,
         decimal? addiCommissionPercent = null,
         decimal? sistecreditoCommissionPercent = null,
-        CreditFeeMode? creditFeeMode = null)
+        CreditFeeMode? creditFeeMode = null) =>
+        UpdateSettings(
+            businessName,
+            currencyCode,
+            defaultLowStockThreshold,
+            themeMode,
+            shippingBaseFee,
+            shippingRatePerKm,
+            shippingRatePerMinute,
+            enabledPaymentMethods,
+            addiCommissionPercent,
+            sistecreditoCommissionPercent,
+            creditFeeMode,
+            expectedVersion: null);
+
+    public AppSettings UpdateSettings(
+        string businessName,
+        string currencyCode,
+        int defaultLowStockThreshold,
+        string? themeMode,
+        decimal? shippingBaseFee,
+        decimal? shippingRatePerKm,
+        decimal? shippingRatePerMinute,
+        string? enabledPaymentMethods,
+        decimal? addiCommissionPercent,
+        decimal? sistecreditoCommissionPercent,
+        CreditFeeMode? creditFeeMode,
+        int? expectedVersion)
     {
         RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageSettings, "modificar la configuración del negocio");
 
@@ -149,6 +171,16 @@ public class SettingsManager : ISettingsService
             RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageSettings, "modificar la configuración del negocio");
 
             var current = _settingsRepository.Get();
+            if (expectedVersion.HasValue && current.Version != expectedVersion.Value)
+            {
+                throw new ConcurrencyConflictException(
+                    "La configuración comercial fue modificada por otra operación simultánea. Recargue los ajustes e intente nuevamente.",
+                    entityType: "Settings",
+                    entityId: "1",
+                    expectedVersion: expectedVersion.Value,
+                    currentVersion: current.Version);
+            }
+
             var previousCurrency = current.CurrencyCode.Trim().ToUpperInvariant();
             if (!string.Equals(previousCurrency, targetCurrency, StringComparison.OrdinalIgnoreCase)
                 && _exchangeRateService != null)
@@ -181,7 +213,7 @@ public class SettingsManager : ISettingsService
     /// Validates preference inputs, converts all catalog product prices at the daily exchange rate when the currency changes,
     /// persists updates atomically, and notifies subscribed components.
     /// </summary>
-    public async Task<SettingsUpdateResult> UpdateSettingsAsync(
+    public Task<SettingsUpdateResult> UpdateSettingsAsync(
         string businessName,
         string currencyCode,
         int defaultLowStockThreshold,
@@ -194,7 +226,38 @@ public class SettingsManager : ISettingsService
         decimal? addiCommissionPercent = null,
         decimal? sistecreditoCommissionPercent = null,
         CreditFeeMode? creditFeeMode = null,
-        bool allowFallbackRate = false)
+        bool allowFallbackRate = false) =>
+        UpdateSettingsAsync(
+            businessName,
+            currencyCode,
+            defaultLowStockThreshold,
+            themeMode,
+            cancellationToken,
+            shippingBaseFee,
+            shippingRatePerKm,
+            shippingRatePerMinute,
+            enabledPaymentMethods,
+            addiCommissionPercent,
+            sistecreditoCommissionPercent,
+            creditFeeMode,
+            allowFallbackRate,
+            expectedVersion: null);
+
+    public async Task<SettingsUpdateResult> UpdateSettingsAsync(
+        string businessName,
+        string currencyCode,
+        int defaultLowStockThreshold,
+        string? themeMode,
+        CancellationToken cancellationToken,
+        decimal? shippingBaseFee,
+        decimal? shippingRatePerKm,
+        decimal? shippingRatePerMinute,
+        string? enabledPaymentMethods,
+        decimal? addiCommissionPercent,
+        decimal? sistecreditoCommissionPercent,
+        CreditFeeMode? creditFeeMode,
+        bool allowFallbackRate,
+        int? expectedVersion)
     {
         RolePermissions.EnsureAuthorized(_authService, RolePermissions.CanManageSettings, "modificar la configuración del negocio");
 
@@ -213,6 +276,16 @@ public class SettingsManager : ISettingsService
         var restoreGenerationBeforeAwait = Volatile.Read(ref _restoreGeneration);
         var initialUserGuid = _authService?.CurrentUser?.UserGuid;
         var initialSettings = _settingsRepository.Get();
+        if (expectedVersion.HasValue && initialSettings.Version != expectedVersion.Value)
+        {
+            throw new ConcurrencyConflictException(
+                "La configuración comercial fue modificada por otra operación simultánea. Recargue los ajustes e intente nuevamente.",
+                entityType: "Settings",
+                entityId: "1",
+                expectedVersion: expectedVersion.Value,
+                currentVersion: initialSettings.Version);
+        }
+
         var initialThemeMode = initialSettings.ThemeMode;
         var previousCurrency = initialSettings.CurrencyCode.Trim().ToUpperInvariant();
         var targetCurrency = currencyCode.Trim().ToUpperInvariant();
@@ -266,6 +339,16 @@ public class SettingsManager : ISettingsService
             }
 
             var settings = _settingsRepository.Get();
+            if (expectedVersion.HasValue && settings.Version != expectedVersion.Value)
+            {
+                throw new ConcurrencyConflictException(
+                    "La configuración comercial fue modificada por otra operación simultánea. Recargue los ajustes e intente nuevamente.",
+                    entityType: "Settings",
+                    entityId: "1",
+                    expectedVersion: expectedVersion.Value,
+                    currentVersion: settings.Version);
+            }
+
             var currentCurrency = settings.CurrencyCode.Trim().ToUpperInvariant();
             if (currencyChanged && !string.Equals(currentCurrency, previousCurrency, StringComparison.OrdinalIgnoreCase))
             {

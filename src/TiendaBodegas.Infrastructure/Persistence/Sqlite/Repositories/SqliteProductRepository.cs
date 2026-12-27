@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Data.Sqlite;
 using TiendaBodegas.Domain.Entities;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Infrastructure.Persistence.Sqlite.Repositories;
@@ -29,7 +30,7 @@ public class SqliteProductRepository : IProductRepository
         using var lease = _context.AcquireConnection();
         using var command = lease.CreateCommand();
         command.CommandText = """
-            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock
+            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock, Version
             FROM Products
             ORDER BY Id;
             """;
@@ -49,7 +50,7 @@ public class SqliteProductRepository : IProductRepository
         using var lease = _context.AcquireConnection();
         using var command = lease.CreateCommand();
         command.CommandText = """
-            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock
+            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock, Version
             FROM Products
             WHERE Id = @Id;
             """;
@@ -68,7 +69,7 @@ public class SqliteProductRepository : IProductRepository
         using var lease = _context.AcquireConnection();
         using var command = lease.CreateCommand();
         command.CommandText = """
-            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock
+            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock, Version
             FROM Products
             WHERE SKU = @Sku COLLATE NOCASE;
             """;
@@ -87,7 +88,7 @@ public class SqliteProductRepository : IProductRepository
         using var lease = _context.AcquireConnection();
         using var command = lease.CreateCommand();
         command.CommandText = """
-            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock
+            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock, Version
             FROM Products
             WHERE Name = @Name;
             """;
@@ -104,7 +105,7 @@ public class SqliteProductRepository : IProductRepository
         using var lease = _context.AcquireConnection();
         using var command = lease.CreateCommand();
         command.CommandText = """
-            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock
+            SELECT Id, Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock, Version
             FROM Products
             WHERE SupplierId = @SupplierId
             ORDER BY Id;
@@ -128,14 +129,15 @@ public class SqliteProductRepository : IProductRepository
         using var lease = _context.AcquireConnection();
         using var command = lease.CreateCommand();
         command.CommandText = """
-            INSERT INTO Products (Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock)
-            VALUES (@Name, @Sku, @Category, @SupplierId, @PurchasePrice, @SalePrice, @MinStock);
+            INSERT INTO Products (Name, SKU, Category, SupplierId, PurchasePrice, SalePrice, MinStock, Version)
+            VALUES (@Name, @Sku, @Category, @SupplierId, @PurchasePrice, @SalePrice, @MinStock, 1);
             SELECT last_insert_rowid();
             """;
         BindProductParameters(command, product);
 
         var newId = Convert.ToInt32(command.ExecuteScalar(), CultureInfo.InvariantCulture);
         product.AssignId(newId);
+        product.SetPersistedVersion(1);
     }
 
     /// <inheritdoc />
@@ -153,14 +155,30 @@ public class SqliteProductRepository : IProductRepository
                 SupplierId = @SupplierId,
                 PurchasePrice = @PurchasePrice,
                 SalePrice = @SalePrice,
-                MinStock = @MinStock
-            WHERE Id = @Id;
+                MinStock = @MinStock,
+                Version = Version + 1
+            WHERE Id = @Id
+              AND Version = @ExpectedVersion;
             """;
         command.Parameters.AddWithValue("@Id", product.Id);
+        command.Parameters.AddWithValue("@ExpectedVersion", product.ExpectedVersion);
         BindProductParameters(command, product);
         var rowsAffected = command.ExecuteNonQuery();
         if (rowsAffected == 0)
-            throw new InvalidOperationException($"No se encontró el producto Id={product.Id} para actualizar.");
+        {
+            var currentVersion = ReadCurrentVersion(lease, product.Id);
+            if (!currentVersion.HasValue)
+                throw new InvalidOperationException($"No se encontró el producto Id={product.Id} para actualizar.");
+
+            throw new ConcurrencyConflictException(
+                "El producto fue modificado por otra operación simultánea. Actualice el catálogo e intente nuevamente.",
+                entityType: "Product",
+                entityId: product.Id.ToString(CultureInfo.InvariantCulture),
+                expectedVersion: product.ExpectedVersion,
+                currentVersion: currentVersion.Value);
+        }
+
+        product.SetPersistedVersion(product.ExpectedVersion + 1);
     }
 
     /// <inheritdoc />
@@ -186,12 +204,27 @@ public class SqliteProductRepository : IProductRepository
                         SupplierId = @SupplierId,
                         PurchasePrice = @PurchasePrice,
                         SalePrice = @SalePrice,
-                        MinStock = @MinStock
-                    WHERE Id = @Id;
+                        MinStock = @MinStock,
+                        Version = Version + 1
+                    WHERE Id = @Id
+                      AND Version = @ExpectedVersion;
                     """;
                 command.Parameters.AddWithValue("@Id", product.Id);
+                command.Parameters.AddWithValue("@ExpectedVersion", product.ExpectedVersion);
                 BindProductParameters(command, product);
-                command.ExecuteNonQuery();
+                var rowsAffected = command.ExecuteNonQuery();
+                if (rowsAffected == 0)
+                {
+                    var currentVersion = ReadCurrentVersion(lease, product.Id);
+                    throw new ConcurrencyConflictException(
+                        $"El producto '{product.Name}' fue modificado concurrentemente durante la actualización masiva. Intente nuevamente.",
+                        entityType: "Product",
+                        entityId: product.Id.ToString(CultureInfo.InvariantCulture),
+                        expectedVersion: product.ExpectedVersion,
+                        currentVersion: currentVersion);
+                }
+
+                product.SetPersistedVersion(product.ExpectedVersion + 1);
             }
         });
     }
@@ -226,6 +259,17 @@ public class SqliteProductRepository : IProductRepository
         command.Parameters.AddWithValue("@MinStock", product.MinStock);
     }
 
+    private static int? ReadCurrentVersion(SqliteConnectionLease lease, int productId)
+    {
+        using var command = lease.CreateCommand();
+        command.CommandText = "SELECT Version FROM Products WHERE Id = @Id;";
+        command.Parameters.AddWithValue("@Id", productId);
+        var scalar = command.ExecuteScalar();
+        return scalar == null || scalar == DBNull.Value
+            ? null
+            : Convert.ToInt32(scalar, CultureInfo.InvariantCulture);
+    }
+
     private static Product MapProduct(SqliteDataReader reader)
     {
         var id = reader.GetInt32(0);
@@ -236,9 +280,11 @@ public class SqliteProductRepository : IProductRepository
         var purchasePrice = decimal.Parse(reader.GetString(5), CultureInfo.InvariantCulture);
         var salePrice = decimal.Parse(reader.GetString(6), CultureInfo.InvariantCulture);
         var minStock = reader.GetInt32(7);
+        var version = reader.FieldCount > 8 && !reader.IsDBNull(8) ? reader.GetInt32(8) : 1;
 
         var product = new Product(name, sku, category, supplierId, purchasePrice, salePrice, minStock);
         product.AssignId(id);
+        product.SetPersistedVersion(version);
         return product;
     }
 }

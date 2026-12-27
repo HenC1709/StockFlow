@@ -922,58 +922,32 @@ public sealed class CashClosureTests : IDisposable
         var dbDir = Path.Combine(_tempDirectory, "v28-upgrade");
         Directory.CreateDirectory(dbDir);
 
-        // 1. Seed a populated database and roll SchemaVersions + Dispatches back to a real v28 state.
+        // 1. Build a genuine v28 database before running v29 and v30 migrations.
         using (var context = new TiendaBodegas.Infrastructure.Persistence.Sqlite.SqliteDataContext(dbDir))
         {
-            context.InitializeSchema();
             using var conn = context.CreateRawOpenConnection();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                PRAGMA foreign_keys = OFF;
-                DELETE FROM SchemaVersions WHERE Version >= 29;
-                CREATE TABLE Dispatches_V28 (
-                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    CreatedAt TEXT NOT NULL,
-                    UpdatedAt TEXT NOT NULL,
-                    MovementId INTEGER NOT NULL,
-                    ProductId INTEGER NOT NULL,
-                    ProductSku TEXT NOT NULL,
-                    ProductName TEXT NOT NULL,
-                    Quantity INTEGER NOT NULL,
-                    UnitPrice TEXT NOT NULL,
-                    SubtotalAmount TEXT NOT NULL,
-                    DistanceKm TEXT NOT NULL,
-                    EstimatedMinutes INTEGER NOT NULL,
-                    ShippingFee TEXT NOT NULL,
-                    TotalAmount TEXT NOT NULL,
-                    PaymentMethod INTEGER NOT NULL,
-                    Status INTEGER NOT NULL,
-                    RecipientName TEXT NOT NULL,
-                    DestinationAddress TEXT NOT NULL,
-                    ReferenceCode TEXT NOT NULL DEFAULT '',
-                    Notes TEXT NOT NULL DEFAULT '',
-                    CreatedBy TEXT NOT NULL DEFAULT '',
-                    ReviewedBy TEXT NOT NULL DEFAULT '',
-                    ReviewNotes TEXT NOT NULL DEFAULT '',
-                    StockRestored INTEGER NOT NULL DEFAULT 0,
-                    OriginChannel TEXT NOT NULL DEFAULT '',
-                    PaymentPlatform TEXT NOT NULL DEFAULT '',
-                    ProofFilePath TEXT NOT NULL DEFAULT '',
-                    CourierName TEXT NOT NULL DEFAULT '',
-                    ShippingPaidByCustomerOnDelivery INTEGER NOT NULL DEFAULT 0,
-                    CreatedByGuid TEXT NOT NULL DEFAULT '',
-                    ReviewedByGuid TEXT NOT NULL DEFAULT '',
-                    SalePaymentMethod INTEGER NOT NULL DEFAULT 0,
-                    CommissionPercent TEXT NOT NULL DEFAULT '0',
-                    CommissionAmount TEXT NOT NULL DEFAULT '0',
-                    FeeAddedToCustomer INTEGER NOT NULL DEFAULT 0,
-                    CurrencyCode TEXT NOT NULL DEFAULT 'USD'
-                );
-                DROP TABLE Dispatches;
-                ALTER TABLE Dispatches_V28 RENAME TO Dispatches;
-                PRAGMA foreign_keys = ON;
-                """;
-            cmd.ExecuteNonQuery();
+            using (var prep = conn.CreateCommand())
+            {
+                prep.CommandText = """
+                    CREATE TABLE IF NOT EXISTS SchemaVersions (
+                        Version INTEGER PRIMARY KEY,
+                        Description TEXT NOT NULL,
+                        AppliedAtUtc TEXT NOT NULL
+                    );
+                    INSERT INTO SchemaVersions (Version, Description, AppliedAtUtc)
+                    VALUES (29, 'placeholder', '2026-01-01T00:00:00Z'),
+                           (30, 'placeholder', '2026-01-01T00:00:00Z');
+                    """;
+                prep.ExecuteNonQuery();
+            }
+
+            TiendaBodegas.Infrastructure.Persistence.Sqlite.SqliteSchemaMigrator.Migrate(conn);
+
+            using (var clean = conn.CreateCommand())
+            {
+                clean.CommandText = "DELETE FROM SchemaVersions WHERE Version >= 29;";
+                clean.ExecuteNonQuery();
+            }
 
             // Insert a legacy product, entry stock, exit movements, an approved (indeterminate) COD dispatch,
             // a pending (provably uncollected) COD dispatch, and a historical CashClosure under v28.
@@ -1044,7 +1018,7 @@ public sealed class CashClosureTests : IDisposable
         var upgradedContext = provider.GetRequiredService<TiendaBodegas.Infrastructure.Persistence.Sqlite.SqliteDataContext>();
         upgradedContext.InitializeSchema();
 
-        Assert.Equal(Enumerable.Range(1, 29).ToArray(),
+        Assert.Equal(Enumerable.Range(1, 30).ToArray(),
             TiendaBodegas.Infrastructure.Persistence.Sqlite.SqliteSchemaMigrator.GetAppliedVersions(upgradedContext).ToArray());
 
         var dispatchService = provider.GetRequiredService<IDispatchService>();

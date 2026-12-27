@@ -156,13 +156,18 @@ public sealed class StoreCreditSettlementAndTraceabilityTests : IDisposable
             "Crédito",
             CustomerDocument: "1020304050"));
 
-        // 1. Duplicate explicit OperationId.
-        credits.RegisterPayment(new RegisterStoreCreditPaymentRequest(
+        // 1. Same explicit OperationId + identical payload recovers confirmed payment; different payload raises conflict (DEC-L1-01).
+        var firstDup = credits.RegisterPayment(new RegisterStoreCreditPaymentRequest(
             created.Id, 50m, PaymentMethodType.Cash, Notes: "Cuota 1", OperationId: "OP-DUP-1"));
 
-        Assert.Throws<InvalidOperationException>(() =>
+        var replayedDup = credits.RegisterPayment(new RegisterStoreCreditPaymentRequest(
+            created.Id, 50m, PaymentMethodType.Cash, Notes: "Cuota 1", OperationId: "OP-DUP-1"));
+        Assert.Equal(firstDup.Id, replayedDup.Id);
+        Assert.Equal(firstDup.Amount, replayedDup.Amount);
+
+        Assert.Throws<TiendaBodegas.Domain.Exceptions.IdempotencyConflictException>(() =>
             credits.RegisterPayment(new RegisterStoreCreditPaymentRequest(
-                created.Id, 50m, PaymentMethodType.Cash, Notes: "Cuota 1", OperationId: "OP-DUP-1")));
+                created.Id, 60m, PaymentMethodType.Cash, Notes: "Cuota 1", OperationId: "OP-DUP-1")));
 
         // 2. Duplicate reference + method + amount even with a different OperationId.
         credits.RegisterPayment(new RegisterStoreCreditPaymentRequest(
@@ -631,8 +636,8 @@ public sealed class StoreCreditSettlementAndTraceabilityTests : IDisposable
         Assert.Equal(20m, credits.GetAccounts().Single(a => a.Id == source.Id).CustomerCreditBalance);
         Assert.Equal(50m, credits.GetAccounts().Single(a => a.Id == target.Id).RemainingBalance);
 
-        // Duplicate OperationId is rejected.
-        Assert.Throws<InvalidOperationException>(() =>
+        // Reusing OperationId with a different amount raises IdempotencyConflictException.
+        Assert.Throws<TiendaBodegas.Domain.Exceptions.IdempotencyConflictException>(() =>
             credits.ApplyCustomerCreditBalanceToCredit(new ApplyCustomerCreditBalanceRequest(
                 source.Id, target.Id, 10m, OperationId: "OP-FAV-APPLY-1")));
 

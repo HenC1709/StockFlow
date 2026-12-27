@@ -23,6 +23,9 @@ public interface IStoreCreditService
     /// <summary>Cancels an open store credit account with an audit reason (administrator only).</summary>
     StoreCreditAccountDto CancelCredit(int accountId, string reason);
 
+    StoreCreditAccountDto CancelCredit(int accountId, string reason, string? operationId) =>
+        CancelCredit(accountId, reason);
+
     /// <summary>Refunds an authorized customer credit balance (saldo a favor) back to the customer with full audit trail.</summary>
     StoreCreditAccountDto RefundCustomerCreditBalance(RefundCustomerCreditBalanceRequest request);
 

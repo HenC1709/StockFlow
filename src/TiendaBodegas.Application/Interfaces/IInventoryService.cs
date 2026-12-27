@@ -14,9 +14,21 @@ public interface IInventoryService
     void RegisterMovement(StockMovementRequest request);
 
     /// <summary>
+    /// Registers an entry or exit movement and returns its confirmed registration snapshot.
+    /// </summary>
+    StockMovementRegistrationResultDto RegisterMovementWithResult(StockMovementRequest request) =>
+        throw new NotSupportedException("El registro con resultado confirmado no está disponible en esta implementación.");
+
+    /// <summary>
     /// Registers a stock entry (replenishment/purchase) for a valid product.
     /// </summary>
     void RegisterEntry(int productId, int quantity, string notes);
+
+    /// <summary>
+    /// Registers a stock entry with optional idempotency key and returns its confirmed snapshot.
+    /// </summary>
+    StockMovementRegistrationResultDto RegisterEntryWithResult(int productId, int quantity, string notes, string? operationId = null) =>
+        throw new NotSupportedException("El registro de entrada con resultado confirmado no está disponible en esta implementación.");
 
     /// <summary>
     /// Registers the initial stock entry for a newly created product that has no prior movements.
@@ -25,9 +37,21 @@ public interface IInventoryService
         RegisterEntry(productId, quantity, notes);
 
     /// <summary>
+    /// Registers the initial stock entry with optional idempotency key and returns its confirmed snapshot.
+    /// </summary>
+    StockMovementRegistrationResultDto RegisterInitialStockWithResult(int productId, int quantity, string notes = "Stock inicial", string? operationId = null) =>
+        RegisterEntryWithResult(productId, quantity, notes, operationId);
+
+    /// <summary>
     /// Registers a stock exit (sale/adjustment) after verifying available stock.
     /// </summary>
     void RegisterExit(int productId, int quantity, string notes);
+
+    /// <summary>
+    /// Registers a stock exit with optional idempotency key and returns its confirmed snapshot.
+    /// </summary>
+    StockMovementRegistrationResultDto RegisterExitWithResult(int productId, int quantity, string notes, string? operationId = null) =>
+        throw new NotSupportedException("El registro de salida con resultado confirmado no está disponible en esta implementación.");
 
     /// <summary>
     /// Retrieves stock movements matching optional filter criteria, ordered from newest to oldest.
@@ -70,6 +94,9 @@ public interface IInventoryService
     /// recording both the underlying stock movement and an auditable modification entry.
     /// </summary>
     ProductModificationDto AdjustStockQuick(int productId, int quantityDelta, string notes = "");
+
+    ProductModificationDto AdjustStockQuick(int productId, int quantityDelta, string notes, string? operationId) =>
+        AdjustStockQuick(productId, quantityDelta, notes);
 
     /// <summary>
     /// Retrieves audited product modifications matching optional filter criteria, ordered from newest to oldest.

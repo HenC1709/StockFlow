@@ -82,6 +82,12 @@ public class AppSettings
     [JsonPropertyName("ZonaHorariaNegocio")]
     public string BusinessTimeZoneId { get; private set; } = DefaultBusinessTimeZoneId;
 
+    [JsonInclude]
+    public int Version { get; private set; } = 1;
+
+    [JsonIgnore]
+    public int ExpectedVersion { get; private set; } = 1;
+
     /// <summary>Default legal maximum effective annual rate reference (Colombian SFC ordinary consumer usury cap).</summary>
     public const decimal DefaultMaxLegalAnnualRatePercent = 29.27m;
 
@@ -197,6 +203,28 @@ public class AppSettings
         BusinessName = businessName.Trim();
         CurrencyCode = currencyCode.Trim().ToUpperInvariant();
         DefaultLowStockThreshold = defaultLowStockThreshold;
+    }
+
+    /// <summary>Hydrates the persisted commercial settings version token.</summary>
+    public void SetPersistedVersion(int version)
+    {
+        var normalized = Math.Max(1, version);
+        Version = normalized;
+        ExpectedVersion = normalized;
+    }
+
+    /// <summary>Updates only the visual theme preference without advancing commercial concurrency version.</summary>
+    public void UpdateThemeOnly(string themeMode)
+    {
+        ThemeMode = ThemeModes.Normalize(themeMode);
+    }
+
+    /// <summary>Advances and synchronizes the expected commercial version token after persistence.</summary>
+    public void AdvancePersistedVersion(int newVersion)
+    {
+        var normalized = Math.Max(1, newVersion);
+        Version = normalized;
+        ExpectedVersion = normalized;
     }
 
     /// <summary>Returns the ordered list of payment methods currently enabled for this store.</summary>

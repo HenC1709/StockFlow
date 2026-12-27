@@ -41,6 +41,32 @@ public interface ISettingsService
         decimal? sistecreditoCommissionPercent = null,
         CreditFeeMode? creditFeeMode = null);
 
+    AppSettings UpdateSettings(
+        string businessName,
+        string currencyCode,
+        int defaultLowStockThreshold,
+        string? themeMode,
+        decimal? shippingBaseFee,
+        decimal? shippingRatePerKm,
+        decimal? shippingRatePerMinute,
+        string? enabledPaymentMethods,
+        decimal? addiCommissionPercent,
+        decimal? sistecreditoCommissionPercent,
+        CreditFeeMode? creditFeeMode,
+        int? expectedVersion) =>
+        UpdateSettings(
+            businessName,
+            currencyCode,
+            defaultLowStockThreshold,
+            themeMode,
+            shippingBaseFee,
+            shippingRatePerKm,
+            shippingRatePerMinute,
+            enabledPaymentMethods,
+            addiCommissionPercent,
+            sistecreditoCommissionPercent,
+            creditFeeMode);
+
     /// <summary>
     /// Validates and persists preferences, converting catalog prices at the daily exchange rate
     /// whenever <paramref name="currencyCode"/> differs from the previously persisted currency.
@@ -60,5 +86,35 @@ public interface ISettingsService
         decimal? sistecreditoCommissionPercent = null,
         CreditFeeMode? creditFeeMode = null,
         bool allowFallbackRate = false);
+
+    Task<SettingsUpdateResult> UpdateSettingsAsync(
+        string businessName,
+        string currencyCode,
+        int defaultLowStockThreshold,
+        string? themeMode,
+        CancellationToken cancellationToken,
+        decimal? shippingBaseFee,
+        decimal? shippingRatePerKm,
+        decimal? shippingRatePerMinute,
+        string? enabledPaymentMethods,
+        decimal? addiCommissionPercent,
+        decimal? sistecreditoCommissionPercent,
+        CreditFeeMode? creditFeeMode,
+        bool allowFallbackRate,
+        int? expectedVersion) =>
+        UpdateSettingsAsync(
+            businessName,
+            currencyCode,
+            defaultLowStockThreshold,
+            themeMode,
+            cancellationToken,
+            shippingBaseFee,
+            shippingRatePerKm,
+            shippingRatePerMinute,
+            enabledPaymentMethods,
+            addiCommissionPercent,
+            sistecreditoCommissionPercent,
+            creditFeeMode,
+            allowFallbackRate);
 }
 

@@ -17,9 +17,14 @@ public partial class ProductFormViewModel : ValidatableViewModel
     private readonly IInventoryService? _inventoryService;
     private readonly IUnitOfWork? _unitOfWork;
     private readonly int? _editingProductId;
+    private readonly int? _editingProductVersion;
     private readonly int _initialStock;
     private readonly string _currencySymbol;
     private readonly string _currencyCode;
+    private string _pendingOperationId = Guid.NewGuid().ToString("N");
+
+    /// <summary>Stable operation key preserved across retries for product creation.</summary>
+    public string PendingOperationId => _pendingOperationId;
 
     [ObservableProperty]
     private string _name = string.Empty;
@@ -129,6 +134,7 @@ public partial class ProductFormViewModel : ValidatableViewModel
         if (productToEdit != null)
         {
             _editingProductId = productToEdit.Id;
+            _editingProductVersion = productToEdit.Version;
             Title = "Editar Producto";
             _name = productToEdit.Name;
             _sku = productToEdit.SKU;
@@ -190,7 +196,8 @@ public partial class ProductFormViewModel : ValidatableViewModel
                         SelectedSupplier?.Id,
                         purchasePrice,
                         salePrice,
-                        minStock);
+                        minStock,
+                        expectedVersion: _editingProductVersion);
 
                     if (_inventoryService != null)
                     {
@@ -212,10 +219,11 @@ public partial class ProductFormViewModel : ValidatableViewModel
                         SelectedSupplier?.Id,
                         purchasePrice,
                         salePrice,
-                        minStock);
+                        minStock,
+                        operationId: _pendingOperationId);
 
                     if (_inventoryService != null && targetStock > 0)
-                        _inventoryService.RegisterInitialStock(created.Id, targetStock, "Stock inicial");
+                        _inventoryService.RegisterInitialStockWithResult(created.Id, targetStock, "Stock inicial", operationId: $"{_pendingOperationId}:init");
                 }
             };
 
@@ -224,10 +232,12 @@ public partial class ProductFormViewModel : ValidatableViewModel
             else
                 persistWork();
 
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             RequestClose?.Invoke(true);
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             FormError = ex.Message;
         }
     }

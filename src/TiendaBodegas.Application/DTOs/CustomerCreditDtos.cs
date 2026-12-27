@@ -16,44 +16,55 @@ public sealed record RegisterCustomerRequest(
 public sealed record SubmitCreditAuthorizationRequest(
     int CustomerId,
     decimal RequestedLimit,
-    string Justification = "");
+    string Justification = "",
+    string? OperationId = null);
 
 /// <summary>Owner command approving a pending authorization or limit-increase request.</summary>
 public sealed record ApproveCreditRequestCommand(
     int RequestId,
     decimal ApprovedLimit,
-    string ReviewNotes = "");
+    string ReviewNotes = "",
+    string? OperationId = null);
 
 /// <summary>Owner command rejecting a pending authorization or limit-increase request.</summary>
 public sealed record RejectCreditRequestCommand(
     int RequestId,
-    string Reason);
+    string Reason,
+    string? OperationId = null);
 
 /// <summary>Owner command directly authorizing a new line, scheduling a limit increase, or reducing an existing limit.</summary>
 public sealed record OwnerSetCreditLimitCommand(
     int CustomerId,
     decimal NewLimit,
-    string Notes = "");
+    string Notes = "",
+    string? OperationId = null);
 
 /// <summary>Owner command suspending an active credit line immediately.</summary>
 public sealed record SuspendCreditLineCommand(
     int CustomerId,
-    string Reason);
+    string Reason,
+    string? OperationId = null);
 
 /// <summary>Owner command reactivating a suspended credit line.</summary>
 public sealed record ReactivateCreditLineCommand(
     int CustomerId,
-    string Notes = "");
+    string Notes = "",
+    string? OperationId = null);
 
 /// <summary>Owner command updating store credit financing rate, legal annual cap, delinquency grace days, and business timezone.</summary>
 public sealed record UpdateCreditFinancingSettingsCommand(
     decimal MonthlyFinancingRatePercent,
     decimal MaxLegalAnnualRatePercent,
     int DelinquencyGraceDays,
-    string BusinessTimeZoneId);
+    string BusinessTimeZoneId,
+    int? ExpectedSettingsVersion = null);
 
-/// <summary>Catalog line item requested for an authorized credit sale (unit price is never accepted from UI).</summary>
-public sealed record CreditSaleItemRequest(int ProductId, int Quantity);
+/// <summary>Catalog line item requested for an authorized credit sale (unit price is never accepted as pricing authority).</summary>
+public sealed record CreditSaleItemRequest(
+    int ProductId,
+    int Quantity,
+    decimal? ExpectedUnitSalePrice = null,
+    int? ExpectedProductVersion = null);
 
 /// <summary>Preview request for computing catalog totals, owner financing, and remaining credit availability.</summary>
 public sealed record CreditSalePreviewRequest(
@@ -69,7 +80,10 @@ public sealed record CreateAuthorizedCreditSaleRequest(
     int InstallmentCount = 1,
     InstallmentFrequency InstallmentFrequency = InstallmentFrequency.Monthly,
     string Notes = "",
-    string OperationId = "");
+    string OperationId = "",
+    decimal? ExpectedMonthlyFinancingRatePercent = null,
+    string? ExpectedCurrencyCode = null,
+    int? ExpectedSettingsVersion = null);
 
 /// <summary>Internal authorization validation output used when external workflows (such as Dispatches) create credit obligations.</summary>
 public sealed record AuthorizedCreditValidationResult(
@@ -227,7 +241,8 @@ public sealed record CreditSalePreviewLineDto(
     int AvailableStock,
     decimal UnitSalePrice,
     decimal LineSubtotal,
-    string CurrencyCode)
+    string CurrencyCode,
+    int ProductVersion = 1)
 {
     public string UnitPriceFormatted => CurrencyFormatter.Format(UnitSalePrice, CurrencyCode);
     public string LineSubtotalFormatted => CurrencyFormatter.Format(LineSubtotal, CurrencyCode);
@@ -265,7 +280,8 @@ public sealed record CreditSalePreviewDto(
     DateTime? FirstDueDate = null,
     DateTime? FinalDueDate = null,
     decimal? MinimumSubtotalRequired = null,
-    IReadOnlyList<CreditSaleInstallmentDto>? InstallmentSchedule = null)
+    IReadOnlyList<CreditSaleInstallmentDto>? InstallmentSchedule = null,
+    int SettingsVersion = 1)
 {
     public string SubtotalFormatted => CurrencyFormatter.Format(Subtotal, CurrencyCode);
     public string FinancingAmountFormatted => CurrencyFormatter.Format(FinancingAmount, CurrencyCode);

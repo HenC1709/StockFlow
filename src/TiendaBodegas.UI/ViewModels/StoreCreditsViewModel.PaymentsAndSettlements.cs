@@ -7,6 +7,22 @@ namespace TiendaBodegas.UI.ViewModels;
 
 public partial class StoreCreditsViewModel
 {
+    private (string Signature, string Key)? _pendingPaymentOp;
+    private (string Signature, string Key)? _pendingBalanceRefundOp;
+    private (string Signature, string Key)? _pendingBalanceApplyOp;
+    private (string Signature, string Key)? _pendingReversalOp;
+    private (string Signature, string Key)? _pendingCancelOp;
+
+    private static string ResolveIntentOperationId(ref (string Signature, string Key)? slot, string signature)
+    {
+        if (slot is { } current && string.Equals(current.Signature, signature, StringComparison.Ordinal))
+            return current.Key;
+
+        var key = Guid.NewGuid().ToString("N");
+        slot = (signature, key);
+        return key;
+    }
+
     // Reference input is shown only for non-cash methods (Transfer / Card), never for Cash.
     public bool ShowPaymentReference => SelectedInstallmentMethod != PaymentMethodType.Cash;
 
@@ -67,14 +83,20 @@ public partial class StoreCreditsViewModel
             var targetFolio = SelectedAccount.FolioCode;
             var customerName = SelectedAccount.CustomerName;
             var resolvedReference = ShowPaymentReference ? PaymentReferenceText : string.Empty;
+            var paymentOpId = ResolveIntentOperationId(
+                ref _pendingPaymentOp,
+                $"{targetId}|{amount:G29}|{(int)SelectedInstallmentMethod}|{resolvedReference?.Trim()}|{PaymentNotesText?.Trim()}|{(int)SelectedOverpaymentMode}");
 
             var payment = _storeCreditService.RegisterPayment(new RegisterStoreCreditPaymentRequest(
                 StoreCreditAccountId: targetId,
                 Amount: amount,
                 PaymentMethod: SelectedInstallmentMethod,
-                ReferenceCode: resolvedReference,
-                Notes: PaymentNotesText,
+                ReferenceCode: resolvedReference ?? string.Empty,
+                Notes: PaymentNotesText ?? string.Empty,
+                OperationId: paymentOpId,
                 OverpaymentHandling: SelectedOverpaymentMode));
+
+            _pendingPaymentOp = null;
 
             PaymentAmountText = string.Empty;
             PaymentReferenceText = string.Empty;
@@ -117,7 +139,12 @@ public partial class StoreCreditsViewModel
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingPaymentOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si el abono se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -144,11 +171,17 @@ public partial class StoreCreditsViewModel
         try
         {
             var reference = ShowCreditBalanceRefundReference ? CreditBalanceRefundReferenceText : string.Empty;
+            var refundOpId = ResolveIntentOperationId(
+                ref _pendingBalanceRefundOp,
+                $"{targetId}|{amount:G29}|{(int)SelectedCreditBalanceRefundMethod}|{reference?.Trim()}");
             _storeCreditService.RefundCustomerCreditBalance(new RefundCustomerCreditBalanceRequest(
                 StoreCreditAccountId: targetId,
                 Amount: amount,
                 PaymentMethod: SelectedCreditBalanceRefundMethod,
-                ReferenceCode: reference));
+                ReferenceCode: reference ?? string.Empty,
+                OperationId: refundOpId));
+
+            _pendingBalanceRefundOp = null;
 
             CreditBalanceRefundReferenceText = string.Empty;
             LoadData();
@@ -158,7 +191,12 @@ public partial class StoreCreditsViewModel
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingBalanceRefundOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la devolución de saldo se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -184,10 +222,16 @@ public partial class StoreCreditsViewModel
 
         try
         {
+            var applyOpId = ResolveIntentOperationId(
+                ref _pendingBalanceApplyOp,
+                $"{sourceId}|{target.Id}|{amountToApply:G29}");
             var payment = _storeCreditService.ApplyCustomerCreditBalanceToCredit(new ApplyCustomerCreditBalanceRequest(
                 SourceAccountId: sourceId,
                 TargetAccountId: target.Id,
-                Amount: amountToApply));
+                Amount: amountToApply,
+                OperationId: applyOpId));
+
+            _pendingBalanceApplyOp = null;
 
             if (payment.IsSettlement)
                 LastSettlementReceipt = _storeCreditService.GetSettlementReceipt(target.Id);
@@ -199,7 +243,12 @@ public partial class StoreCreditsViewModel
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingBalanceApplyOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la aplicación de saldo se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -230,10 +279,16 @@ public partial class StoreCreditsViewModel
         {
             var targetId = SelectedAccount.Id;
             var wasSettled = SelectedAccount.IsSettled;
+            var reversalOpId = ResolveIntentOperationId(
+                ref _pendingReversalOp,
+                $"{targetId}|{payment.Id}|{reason}");
             _storeCreditService.ReversePayment(new ReverseStoreCreditPaymentRequest(
                 targetId,
                 payment.Id,
-                reason));
+                reason,
+                OperationId: reversalOpId));
+
+            _pendingReversalOp = null;
 
             ReversalReasonText = string.Empty;
             if (LastSettlementReceipt?.CreditId == targetId)
@@ -251,7 +306,12 @@ public partial class StoreCreditsViewModel
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingReversalOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la reversión del abono se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 
@@ -303,7 +363,9 @@ public partial class StoreCreditsViewModel
         try
         {
             var targetId = SelectedAccount.Id;
-            var updated = _storeCreditService.CancelCredit(targetId, reason);
+            var cancelOpId = ResolveIntentOperationId(ref _pendingCancelOp, $"{targetId}|{reason}");
+            var updated = _storeCreditService.CancelCredit(targetId, reason, cancelOpId);
+            _pendingCancelOp = null;
             CancelReasonText = string.Empty;
             LoadData();
             SelectedAccount = Accounts.FirstOrDefault(a => a.Id == targetId) ?? SelectedAccount;
@@ -312,7 +374,12 @@ public partial class StoreCreditsViewModel
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
+            _pendingCancelOp = null;
             SetErrorStatus(ex.Message);
+        }
+        catch (Exception)
+        {
+            SetErrorStatus("No se pudo confirmar si la anulación del crédito se registró. Reintente la acción para verificar o completar sin duplicar.");
         }
     }
 

@@ -7,6 +7,7 @@ using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Application.Services;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 
 namespace TiendaBodegas.UI.ViewModels;
 
@@ -92,6 +93,19 @@ public partial class CreditSaleFormViewModel : ObservableObject
     private readonly List<CreditSaleCatalogOption> _allCatalogOptions = new();
     private readonly bool _isOwner;
     private string _pendingOperationId = Guid.NewGuid().ToString("N");
+    private CreateAuthorizedCreditSaleRequest? _uncertainSaleRequest;
+
+    /// <summary>Stable operation key preserved across retries for the current credit sale intent.</summary>
+    public string PendingOperationId => _pendingOperationId;
+
+    /// <summary>Indicates whether the last confirmation ended with an unknown outcome and retains its request payload.</summary>
+    public bool HasUncertainPendingOperation => _uncertainSaleRequest != null;
+
+    private void RotateOperationIdIfSafe()
+    {
+        if (_uncertainSaleRequest == null)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+    }
     private CustomerDocumentType? _queriedDocumentType;
     private string? _queriedDocumentDigits;
 
@@ -700,32 +714,78 @@ public partial class CreditSaleFormViewModel : ObservableObject
     public void ConfirmSale()
     {
         ClearStatus();
-        if (FoundCustomer == null || CartItems.Count == 0)
+        CreateAuthorizedCreditSaleRequest request;
+        if (_uncertainSaleRequest != null)
         {
-            SetErrorStatus("Consulte un cliente autorizado y agregue al menos un producto del catálogo.");
-            return;
+            request = _uncertainSaleRequest;
         }
-
-        IsSubmitting = true;
-        try
+        else
         {
-            var items = CartItems.Select(i => new CreditSaleItemRequest(i.ProductId, i.Quantity)).ToList();
-            CreatedAccount = _customerCreditService.CreateAuthorizedCreditSale(new CreateAuthorizedCreditSaleRequest(
+            if (FoundCustomer == null || CartItems.Count == 0)
+            {
+                SetErrorStatus("Consulte un cliente autorizado y agregue al menos un producto del catálogo.");
+                return;
+            }
+
+            var previewLinesByProduct = (Preview?.Items ?? Array.Empty<CreditSalePreviewLineDto>())
+                .ToDictionary(l => l.ProductId);
+
+            var items = CartItems.Select(i =>
+            {
+                previewLinesByProduct.TryGetValue(i.ProductId, out var previewLine);
+                return new CreditSaleItemRequest(
+                    ProductId: i.ProductId,
+                    Quantity: i.Quantity,
+                    ExpectedUnitSalePrice: previewLine?.UnitSalePrice ?? i.UnitPrice,
+                    ExpectedProductVersion: previewLine?.ProductVersion);
+            }).ToList();
+
+            request = new CreateAuthorizedCreditSaleRequest(
                 CustomerId: FoundCustomer.CustomerId,
                 Items: items,
                 InstallmentCount: SelectedInstallmentCount,
                 InstallmentFrequency: SelectedInstallmentFrequency,
                 Notes: Notes,
-                OperationId: _pendingOperationId));
+                OperationId: _pendingOperationId,
+                ExpectedMonthlyFinancingRatePercent: Preview?.MonthlyRatePercent,
+                ExpectedCurrencyCode: Preview?.CurrencyCode ?? CurrencyCode,
+                ExpectedSettingsVersion: Preview?.SettingsVersion);
+        }
 
+        IsSubmitting = true;
+        try
+        {
+            CreatedAccount = _customerCreditService.CreateAuthorizedCreditSale(request);
+
+            _uncertainSaleRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             RequestClose?.Invoke(true);
+        }
+        catch (StaleCommercialDataException ex)
+        {
+            // Known rollback: keep cart items and notes intact, refresh live preview, and rotate key for explicit reconfirmation.
+            _uncertainSaleRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+            SetErrorStatus(ex.Message);
+            if (FoundCustomer != null)
+                FoundCustomer = _customerCreditService.LookupCustomerByDocument(FoundCustomer.DocumentType, FoundCustomer.DocumentNumber);
+            RefreshPreview();
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         {
-            // Keep cart items and notes intact so the employee can correct and retry safely.
+            // Known domain rejection with rollback: rotate key so a corrected retry starts cleanly.
+            _uncertainSaleRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             SetErrorStatus(ex.Message);
-            FoundCustomer = _customerCreditService.LookupCustomerByDocument(FoundCustomer.DocumentType, FoundCustomer.DocumentNumber);
+            if (FoundCustomer != null)
+                FoundCustomer = _customerCreditService.LookupCustomerByDocument(FoundCustomer.DocumentType, FoundCustomer.DocumentNumber);
             RefreshPreview();
+        }
+        catch (Exception)
+        {
+            // Transient or unknown outcome: preserve exact request and OperationId across retries and reloads.
+            _uncertainSaleRequest = request;
+            SetErrorStatus("No se pudo confirmar si la venta a crédito se registró. Reintente confirmar para verificar o completar sin duplicar.");
         }
         finally
         {
@@ -761,13 +821,13 @@ public partial class CreditSaleFormViewModel : ObservableObject
             InstallmentCountOptions,
             value,
             SelectedInstallmentCount);
-        _pendingOperationId = Guid.NewGuid().ToString("N");
+        RotateOperationIdIfSafe();
         RefreshPreview();
     }
 
     partial void OnSelectedInstallmentCountChanged(int value)
     {
-        _pendingOperationId = Guid.NewGuid().ToString("N");
+        RotateOperationIdIfSafe();
         OnPropertyChanged(nameof(ToggleScheduleButtonText));
         RefreshPreview();
     }
@@ -789,7 +849,7 @@ public partial class CreditSaleFormViewModel : ObservableObject
         ShowRequestForm = false;
         ShowInstallmentSchedule = false;
         IsCatalogBrowseOpen = false;
-        _pendingOperationId = Guid.NewGuid().ToString("N");
+        RotateOperationIdIfSafe();
         DocumentStaleNotice = "El documento cambió. Presione Enter o «Consultar» para validar el cliente.";
     }
 
@@ -868,7 +928,7 @@ public partial class CreditSaleFormViewModel : ObservableObject
 
     private void OnCartChanged()
     {
-        _pendingOperationId = Guid.NewGuid().ToString("N");
+        RotateOperationIdIfSafe();
         OnPropertyChanged(nameof(HasCartItems));
         OnPropertyChanged(nameof(HasNoCartItems));
         if (CartItems.Count == 0)

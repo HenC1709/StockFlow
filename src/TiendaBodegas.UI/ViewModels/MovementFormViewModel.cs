@@ -7,6 +7,7 @@ using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Application.Services;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 
 namespace TiendaBodegas.UI.ViewModels;
 
@@ -22,8 +23,23 @@ public sealed record MovementTypeOption(MovementType Type, string Label);
 public partial class MovementFormViewModel : ValidatableViewModel
 {
     private readonly IInventoryService _inventoryService;
+    private readonly ICatalogService _catalogService;
     private readonly ISettingsService? _settingsService;
-    private readonly string _currencyCode;
+    private string _currencyCode;
+    private string _pendingOperationId = Guid.NewGuid().ToString("N");
+    private StockMovementRequest? _uncertainRequest;
+
+    /// <summary>Stable operation key preserved across retries for the current movement intent.</summary>
+    public string PendingOperationId => _pendingOperationId;
+
+    /// <summary>Indicates whether the last submission failed with an unknown outcome and retains its request payload.</summary>
+    public bool HasUncertainPendingOperation => _uncertainRequest != null;
+
+    private void RotateOperationIdIfSafe()
+    {
+        if (_uncertainRequest == null)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+    }
 
     [ObservableProperty]
     private MovementType _selectedMovementType;
@@ -226,6 +242,7 @@ public partial class MovementFormViewModel : ValidatableViewModel
         ISettingsService? settingsService = null)
     {
         _inventoryService = inventoryService;
+        _catalogService = catalogService;
         _settingsService = settingsService;
         _selectedMovementType = initialMovementType;
 
@@ -262,6 +279,7 @@ public partial class MovementFormViewModel : ValidatableViewModel
     /// </summary>
     partial void OnSelectedMovementTypeChanged(MovementType value)
     {
+        _pendingOperationId = Guid.NewGuid().ToString("N");
         FormError = string.Empty;
         OnPropertyChanged(nameof(Title));
         OnPropertyChanged(nameof(Subtitle));
@@ -281,6 +299,7 @@ public partial class MovementFormViewModel : ValidatableViewModel
     /// </summary>
     partial void OnSelectedProductChanged(Product? value)
     {
+        RotateOperationIdIfSafe();
         FormError = string.Empty;
         ValidateProduct();
         OnPropertyChanged(nameof(ShowAvailableStock));
@@ -295,6 +314,7 @@ public partial class MovementFormViewModel : ValidatableViewModel
     /// </summary>
     partial void OnQuantityTextChanged(string value)
     {
+        RotateOperationIdIfSafe();
         FormError = string.Empty;
         ValidateQuantity();
         OnPropertyChanged(nameof(ShowCommissionPreview));
@@ -304,6 +324,7 @@ public partial class MovementFormViewModel : ValidatableViewModel
 
     partial void OnSelectedPaymentMethodChanged(PaymentMethodType value)
     {
+        RotateOperationIdIfSafe();
         FormError = string.Empty;
         OnPropertyChanged(nameof(ShowPaymentReference));
         OnPropertyChanged(nameof(PaymentReferenceLabel));
@@ -316,18 +337,27 @@ public partial class MovementFormViewModel : ValidatableViewModel
 
     partial void OnPaymentReferenceChanged(string value)
     {
+        RotateOperationIdIfSafe();
         FormError = string.Empty;
         ValidatePaymentReference();
     }
 
+    partial void OnNotesChanged(string value)
+    {
+        RotateOperationIdIfSafe();
+        FormError = string.Empty;
+    }
+
     partial void OnCustomerNameChanged(string value)
     {
+        RotateOperationIdIfSafe();
         FormError = string.Empty;
         ValidateCustomerName();
     }
 
     partial void OnSelectedCustomerDocumentTypeChanged(CustomerDocumentType value)
     {
+        RotateOperationIdIfSafe();
         FormError = string.Empty;
         if (ShowStoreCreditFields && !string.IsNullOrWhiteSpace(CustomerDocument))
             ValidateCustomerDocument();
@@ -335,12 +365,14 @@ public partial class MovementFormViewModel : ValidatableViewModel
 
     partial void OnCustomerDocumentChanged(string value)
     {
+        RotateOperationIdIfSafe();
         FormError = string.Empty;
         ValidateCustomerDocument();
     }
 
     partial void OnSelectedCreditFrequencyChanged(InstallmentFrequency value)
     {
+        RotateOperationIdIfSafe();
         SelectedCreditInstallmentCount = InstallmentPickerHelper.RefreshCountOptions(
             CreditInstallmentCountOptions,
             value,
@@ -355,40 +387,86 @@ public partial class MovementFormViewModel : ValidatableViewModel
     public void Save()
     {
         FormError = string.Empty;
-        ValidateAll();
-
-        if (HasErrors || SelectedProduct == null || !TryParsePositiveQuantity(QuantityText, out var quantity))
-            return;
-
-        var canonicalCreditDocument = string.Empty;
-        if (ShowStoreCreditFields)
+        StockMovementRequest request;
+        if (_uncertainRequest != null)
         {
-            canonicalCreditDocument = CustomerDocumentId.Create(SelectedCustomerDocumentType, CustomerDocument).CanonicalValue;
+            request = _uncertainRequest;
         }
+        else
+        {
+            ValidateAll();
 
-        var request = new StockMovementRequest(
-            SelectedProduct.Id,
-            SelectedMovementType,
-            quantity,
-            Notes?.Trim() ?? string.Empty,
-            IsSaleExit ? SelectedPaymentMethod : PaymentMethodType.Cash,
-            ShowPaymentReference ? (PaymentReference?.Trim() ?? string.Empty) : string.Empty,
-            ShowStoreCreditFields ? (CustomerName?.Trim() ?? string.Empty) : string.Empty,
-            canonicalCreditDocument,
-            ShowStoreCreditFields ? (CustomerPhone?.Trim() ?? string.Empty) : string.Empty,
-            null,
-            ShowStoreCreditFields ? SelectedCreditInstallmentCount : 1,
-            ShowStoreCreditFields ? SelectedCreditFrequency : InstallmentFrequency.Monthly);
+            if (HasErrors || SelectedProduct == null || !TryParsePositiveQuantity(QuantityText, out var quantity))
+                return;
+
+            var canonicalCreditDocument = string.Empty;
+            if (ShowStoreCreditFields)
+            {
+                canonicalCreditDocument = CustomerDocumentId.Create(SelectedCustomerDocumentType, CustomerDocument).CanonicalValue;
+            }
+
+            request = new StockMovementRequest(
+                SelectedProduct.Id,
+                SelectedMovementType,
+                quantity,
+                Notes?.Trim() ?? string.Empty,
+                IsSaleExit ? SelectedPaymentMethod : PaymentMethodType.Cash,
+                ShowPaymentReference ? (PaymentReference?.Trim() ?? string.Empty) : string.Empty,
+                ShowStoreCreditFields ? (CustomerName?.Trim() ?? string.Empty) : string.Empty,
+                canonicalCreditDocument,
+                ShowStoreCreditFields ? (CustomerPhone?.Trim() ?? string.Empty) : string.Empty,
+                null,
+                ShowStoreCreditFields ? SelectedCreditInstallmentCount : 1,
+                ShowStoreCreditFields ? SelectedCreditFrequency : InstallmentFrequency.Monthly,
+                ExpectedUnitPrice: IsSaleExit ? SelectedProduct.SalePrice : null,
+                ExpectedProductVersion: IsSaleExit ? SelectedProduct.Version : null,
+                ExpectedCurrencyCode: IsSaleExit ? _currencyCode : null,
+                OperationId: _pendingOperationId);
+        }
 
         try
         {
             _inventoryService.RegisterMovement(request);
+            _uncertainRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             RequestClose?.Invoke(true);
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (StaleCommercialDataException ex)
         {
+            _uncertainRequest = null;
+            RefreshCatalogAfterConflict(request.ProductId);
+            // Known rollback: rotate key so the next confirmation represents the updated commercial terms.
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             FormError = ex.Message;
         }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            // Known domain rejection with rollback: rotate key for the next corrected attempt.
+            _uncertainRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+            FormError = ex.Message;
+        }
+        catch (Exception)
+        {
+            // Transient or unknown outcome: preserve exact request and OperationId across retries and reloads.
+            _uncertainRequest = request;
+            FormError = "No se pudo confirmar si el movimiento se registró. Reintente guardar para verificar o completar sin duplicar.";
+        }
+    }
+
+    private void RefreshCatalogAfterConflict(int selectedProductId)
+    {
+        var updatedSettings = _settingsService?.GetSettings();
+        if (updatedSettings != null)
+            _currencyCode = CurrencyFormatter.NormalizeCurrencyCode(updatedSettings.CurrencyCode);
+
+        Products.Clear();
+        foreach (var product in _catalogService.GetAllProducts())
+            Products.Add(product);
+
+        SelectedProduct = Products.FirstOrDefault(p => p.Id == selectedProductId);
+        OnPropertyChanged(nameof(CommissionPreviewText));
+        OnPropertyChanged(nameof(CreditInstallmentPreviewText));
     }
 
     /// <summary>

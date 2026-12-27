@@ -16,7 +16,8 @@ public sealed record AssembleMarketComboRequest(
     decimal SalePrice,
     int ComboQuantity,
     IReadOnlyList<MarketComboComponentRequest> Components,
-    int MinStock = 2);
+    int MinStock = 2,
+    string? OperationId = null);
 
 /// <summary>
 /// Per-component stock deduction applied during market combo assembly.
@@ -66,7 +67,8 @@ public sealed record MarketComboDetailDto(
     int MinStock,
     int CurrentComboStock,
     int MaxAdditionalAssemblable,
-    IReadOnlyList<MarketComboComponentDetailDto> Components);
+    IReadOnlyList<MarketComboComponentDetailDto> Components,
+    int ProductVersion = 1);
 
 /// <summary>
 /// Request payload to modify an existing market combo's metadata, component recipe, and assembled stock level.
@@ -79,7 +81,9 @@ public sealed record UpdateMarketComboRequest(
     decimal SalePrice,
     int TargetComboStock,
     IReadOnlyList<MarketComboComponentRequest> Components,
-    int MinStock = 2);
+    int MinStock = 2,
+    int? ExpectedVersion = null,
+    string? OperationId = null);
 
 /// <summary>
 /// Result returned after atomically updating a market combo and applying net component stock deltas.

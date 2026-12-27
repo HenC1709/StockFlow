@@ -44,6 +44,8 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
     private readonly IAuthService? _authService;
     private bool _isLoading;
     private string _savedCurrencyCode = "USD";
+    private string _loadedThemeMode = "Light";
+    private int _loadedSettingsVersion = 1;
     private CancellationTokenSource? _previewCts;
     private CancellationTokenSource? _saveCts;
     private bool _disposed;
@@ -368,6 +370,7 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
         try
         {
             SelectedThemeMode = updated.ThemeMode;
+            _loadedThemeMode = updated.ThemeMode;
         }
         finally
         {
@@ -392,6 +395,8 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
                     : "USD";
 
             _savedCurrencyCode = normalizedCurrency;
+            _loadedSettingsVersion = settings.Version;
+            _loadedThemeMode = settings.ThemeMode;
             BusinessName = settings.BusinessName;
             SelectedCurrencyCode = normalizedCurrency;
             LowStockThresholdText = settings.DefaultLowStockThreshold.ToString(CultureInfo.InvariantCulture);
@@ -508,8 +513,10 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
                 monthlyRate,
                 maxLegalEa,
                 graceDays,
-                SelectedBusinessTimeZoneId));
+                SelectedBusinessTimeZoneId,
+                ExpectedSettingsVersion: _loadedSettingsVersion));
 
+            _loadedSettingsVersion = _settingsService.GetSettings().Version;
             var ea = CreditPricingCalculator.ComputeEquivalentAnnualRatePercent(monthlyRate);
             IsCreditFinancingError = false;
             CreditFinancingStatusMessage = $"Configuración guardada: {monthlyRate:0.##}% mensual ({ea:0.##}% E.A.). Solo aplicará a nuevas ventas a crédito.";
@@ -592,11 +599,15 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
                 }
             }
 
+            var themeModeToSave = string.Equals(SelectedThemeMode, _loadedThemeMode, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : SelectedThemeMode;
+
             var result = await _settingsService.UpdateSettingsAsync(
                 BusinessName,
                 targetCurrency,
                 threshold,
-                SelectedThemeMode,
+                themeModeToSave,
                 cancellationToken: saveCts.Token,
                 shippingBaseFee: baseFee,
                 shippingRatePerKm: perKm,
@@ -605,12 +616,15 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
                 addiCommissionPercent: addiCommission,
                 sistecreditoCommissionPercent: sistecreditoCommission,
                 creditFeeMode: SelectedCreditFeeMode,
-                allowFallbackRate: allowFallbackRate);
+                allowFallbackRate: allowFallbackRate,
+                expectedVersion: _loadedSettingsVersion);
 
             if (saveCts.IsCancellationRequested)
                 return;
 
             _savedCurrencyCode = result.Settings.CurrencyCode;
+            _loadedSettingsVersion = result.Settings.Version;
+            _loadedThemeMode = result.Settings.ThemeMode;
             _isLoading = true;
             try
             {

@@ -8,6 +8,7 @@ using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Application.Services;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.UI.Services;
 
 namespace TiendaBodegas.UI.ViewModels;
@@ -26,6 +27,14 @@ public partial class DispatchTicketFormViewModel : ValidatableViewModel
     private readonly IDialogService? _dialogService;
     private bool _isUpdatingCalculatedFee;
     private bool _hasManualFeeOverride;
+    private string _pendingOperationId = Guid.NewGuid().ToString("N");
+    private CreateDispatchRequest? _uncertainRequest;
+
+    /// <summary>Stable operation key preserved across retries for the current dispatch intent.</summary>
+    public string PendingOperationId => _pendingOperationId;
+
+    /// <summary>Indicates whether the last submission failed with an unknown outcome and retains its request payload.</summary>
+    public bool HasUncertainPendingOperation => _uncertainRequest != null;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ProductId))]
@@ -578,25 +587,30 @@ public partial class DispatchTicketFormViewModel : ValidatableViewModel
     public void Save()
     {
         FormError = string.Empty;
-        ValidateQuantity();
-        ValidateRecipient();
-        ValidateDestination();
-        ValidateRouteAndFee();
-        ValidateReferenceCode();
-        ValidateCustomerDocument();
-
-        if (HasErrors
-            || !TryParsePositiveInt(QuantityText, out var quantity)
-            || !TryParseNonNegativeDecimal(DistanceKmText, out var distanceKm)
-            || !TryParseNonNegativeInt(EstimatedMinutesText, out var estimatedMinutes)
-            || !TryParseShippingFee(ShippingFeeText, CurrencyCode, out var shippingFee))
+        CreateDispatchRequest request;
+        if (_uncertainRequest != null)
         {
-            ValidationFailed?.Invoke();
-            return;
+            request = _uncertainRequest;
         }
-
-        try
+        else
         {
+            ValidateQuantity();
+            ValidateRecipient();
+            ValidateDestination();
+            ValidateRouteAndFee();
+            ValidateReferenceCode();
+            ValidateCustomerDocument();
+
+            if (HasErrors
+                || !TryParsePositiveInt(QuantityText, out var quantity)
+                || !TryParseNonNegativeDecimal(DistanceKmText, out var distanceKm)
+                || !TryParseNonNegativeInt(EstimatedMinutesText, out var estimatedMinutes)
+                || !TryParseShippingFee(ShippingFeeText, CurrencyCode, out var shippingFee))
+            {
+                ValidationFailed?.Invoke();
+                return;
+            }
+
             var paymentMethod = IsCashOnDelivery
                 ? DispatchPaymentMethod.CashOnDelivery
                 : DispatchPaymentMethod.Prepaid;
@@ -611,7 +625,7 @@ public partial class DispatchTicketFormViewModel : ValidatableViewModel
                     : PaymentMethodCatalog.GetLabel(SelectedPrepaidMethod))
                 : string.Empty;
 
-            CreatedOrder = _dispatchService.CreatePendingDispatch(new CreateDispatchRequest(
+            request = new CreateDispatchRequest(
                 ProductId,
                 quantity,
                 RecipientName,
@@ -634,13 +648,39 @@ public partial class DispatchTicketFormViewModel : ValidatableViewModel
                 IsPrepaid && IsPrepaidStoreCredit ? CustomerPhone : string.Empty,
                 null,
                 IsPrepaid && IsPrepaidStoreCredit ? SelectedCreditInstallmentCount : 1,
-                IsPrepaid && IsPrepaidStoreCredit ? SelectedCreditFrequency : InstallmentFrequency.Monthly));
+                IsPrepaid && IsPrepaidStoreCredit ? SelectedCreditFrequency : InstallmentFrequency.Monthly,
+                ExpectedUnitPrice: SelectedProduct.SalePrice,
+                ExpectedProductVersion: SelectedProduct.ProductVersion,
+                ExpectedCurrencyCode: CurrencyCode,
+                OperationId: _pendingOperationId);
+        }
 
+        try
+        {
+            CreatedOrder = _dispatchService.CreatePendingDispatch(request);
+
+            _uncertainRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             RequestClose?.Invoke(true);
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (StaleCommercialDataException ex)
         {
+            _uncertainRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             FormError = ex.Message;
+            ValidationFailed?.Invoke();
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            _uncertainRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+            FormError = ex.Message;
+            ValidationFailed?.Invoke();
+        }
+        catch (Exception)
+        {
+            _uncertainRequest = request;
+            FormError = "No se pudo confirmar si el envío se registró. Reintente guardar para verificar o completar sin duplicar.";
             ValidationFailed?.Invoke();
         }
     }

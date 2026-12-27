@@ -1,6 +1,8 @@
+using System.Globalization;
 using TiendaBodegas.Application.Interfaces;
 using TiendaBodegas.Domain.Entities;
 using TiendaBodegas.Domain.Enums;
+using TiendaBodegas.Domain.Exceptions;
 using TiendaBodegas.Domain.Interfaces;
 
 namespace TiendaBodegas.Application.Services;
@@ -26,6 +28,7 @@ public class CatalogManager : ICatalogService
     private readonly IUnitOfWork? _unitOfWork;
     private readonly IDispatchRepository? _dispatchRepository;
     private readonly IStoreCreditRepository? _storeCreditRepository;
+    private readonly IdempotencyCoordinator _idempotency;
 
     /// <summary>
     /// Initializes a new instance of <see cref="CatalogManager"/>.
@@ -38,7 +41,8 @@ public class CatalogManager : ICatalogService
         IAuthService? authService = null,
         IUnitOfWork? unitOfWork = null,
         IDispatchRepository? dispatchRepository = null,
-        IStoreCreditRepository? storeCreditRepository = null)
+        IStoreCreditRepository? storeCreditRepository = null,
+        IIdempotencyRepository? idempotencyRepository = null)
     {
         _productRepository = productRepository;
         _supplierRepository = supplierRepository;
@@ -48,6 +52,7 @@ public class CatalogManager : ICatalogService
         _unitOfWork = unitOfWork;
         _dispatchRepository = dispatchRepository;
         _storeCreditRepository = storeCreditRepository;
+        _idempotency = new IdempotencyCoordinator(idempotencyRepository, authService, unitOfWork);
     }
 
     /// <summary>
@@ -65,27 +70,53 @@ public class CatalogManager : ICatalogService
         int? supplierId,
         decimal purchasePrice,
         decimal salePrice,
-        int minStock = 0)
+        int minStock = 0) =>
+        CreateProduct(name, sku, category, supplierId, purchasePrice, salePrice, minStock, operationId: null);
+
+    public Product CreateProduct(
+        string name,
+        string sku,
+        string category,
+        int? supplierId,
+        decimal purchasePrice,
+        decimal salePrice,
+        int minStock,
+        string? operationId)
     {
         EnsureCanManageCatalog("crear productos en el catálogo");
-        return ExecuteInTransaction(() =>
-        {
-            EnsureCanManageCatalog("crear productos en el catálogo");
-            ValidateProductInputs(name, sku, category, supplierId, purchasePrice, salePrice, minStock, excludeProductId: null);
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CatalogProductCreate,
+            operationId,
+            () => new
+            {
+                Name = IdempotencyRequestHasher.PreservedTrim(name),
+                Sku = IdempotencyRequestHasher.PreservedTrim(sku),
+                Category = IdempotencyRequestHasher.PreservedTrim(category),
+                SupplierId = supplierId,
+                PurchasePrice = IdempotencyRequestHasher.ExactDecimal(purchasePrice),
+                SalePrice = IdempotencyRequestHasher.ExactDecimal(salePrice),
+                MinStock = minStock
+            },
+            authorizeInTransaction: () => EnsureCanManageCatalog("crear productos en el catálogo"),
+            executeMutation: () =>
+            {
+                ValidateProductInputs(name, sku, category, supplierId, purchasePrice, salePrice, minStock, excludeProductId: null);
 
-            var product = new Product(name, sku, category, supplierId, purchasePrice, salePrice, minStock);
-            _productRepository.Add(product);
+                var product = new Product(name, sku, category, supplierId, purchasePrice, salePrice, minStock);
+                _productRepository.Add(product);
 
-            RecordProductAudit(
-                product.Id,
-                product.SKU,
-                product.Name,
-                "Creación de producto",
-                stock: 0,
-                notes: $"Categoría: {product.Category} · Venta: {product.SalePrice:0.##} · Mín.: {product.MinStock}");
+                RecordProductAudit(
+                    product.Id,
+                    product.SKU,
+                    product.Name,
+                    "Creación de producto",
+                    stock: 0,
+                    notes: $"Categoría: {product.Category} · Venta: {product.SalePrice:0.##} · Mín.: {product.MinStock}");
 
-            return product;
-        });
+                return product;
+            },
+            extractEntityInfo: product => ("Product", product.Id),
+            onRecovered: product => product.SetPersistedVersion(product.Version));
     }
 
     /// <summary>
@@ -99,7 +130,19 @@ public class CatalogManager : ICatalogService
         int? supplierId,
         decimal purchasePrice,
         decimal salePrice,
-        int minStock = 0)
+        int minStock = 0) =>
+        UpdateProduct(id, name, sku, category, supplierId, purchasePrice, salePrice, minStock, expectedVersion: null);
+
+    public void UpdateProduct(
+        int id,
+        string name,
+        string sku,
+        string category,
+        int? supplierId,
+        decimal purchasePrice,
+        decimal salePrice,
+        int minStock,
+        int? expectedVersion)
     {
         EnsureCanManageCatalog("editar productos del catálogo");
         ExecuteInTransaction(() =>
@@ -107,6 +150,16 @@ public class CatalogManager : ICatalogService
             EnsureCanManageCatalog("editar productos del catálogo");
             var existing = _productRepository.GetById(id)
                 ?? throw new ArgumentException("El producto especificado no existe.", nameof(id));
+
+            if (expectedVersion.HasValue && existing.Version != expectedVersion.Value)
+            {
+                throw new ConcurrencyConflictException(
+                    $"El producto '{existing.Name}' fue modificado por otra operación simultánea. Actualice el catálogo e intente nuevamente.",
+                    entityType: "Product",
+                    entityId: id.ToString(CultureInfo.InvariantCulture),
+                    expectedVersion: expectedVersion.Value,
+                    currentVersion: existing.Version);
+            }
 
             ValidateProductInputs(name, sku, category, supplierId, purchasePrice, salePrice, minStock, excludeProductId: id);
 
@@ -253,18 +306,39 @@ public class CatalogManager : ICatalogService
         string contact,
         string mainCategory,
         SupplierStatus status = SupplierStatus.Active,
-        string code = "")
+        string code = "") =>
+        CreateSupplier(name, contact, mainCategory, status, code, operationId: null);
+
+    public Supplier CreateSupplier(
+        string name,
+        string contact,
+        string mainCategory,
+        SupplierStatus status,
+        string code,
+        string? operationId)
     {
         EnsureCanManageCatalog("crear proveedores");
-        return ExecuteInTransaction(() =>
-        {
-            EnsureCanManageCatalog("crear proveedores");
-            ValidateSupplierInputs(name, contact, mainCategory, status, code, excludeSupplierId: null);
+        return _idempotency.Execute(
+            IdempotencyOperationTypes.CatalogSupplierCreate,
+            operationId,
+            () => new
+            {
+                Name = IdempotencyRequestHasher.PreservedTrim(name),
+                Contact = IdempotencyRequestHasher.PreservedTrim(contact),
+                MainCategory = IdempotencyRequestHasher.PreservedTrim(mainCategory),
+                Status = (int)status,
+                Code = IdempotencyRequestHasher.PreservedTrim(code)
+            },
+            authorizeInTransaction: () => EnsureCanManageCatalog("crear proveedores"),
+            executeMutation: () =>
+            {
+                ValidateSupplierInputs(name, contact, mainCategory, status, code, excludeSupplierId: null);
 
-            var supplier = new Supplier(name, contact, mainCategory, status, code);
-            _supplierRepository.Add(supplier);
-            return supplier;
-        });
+                var supplier = new Supplier(name, contact, mainCategory, status, code);
+                _supplierRepository.Add(supplier);
+                return supplier;
+            },
+            extractEntityInfo: supplier => ("Supplier", supplier.Id));
     }
 
     /// <summary>

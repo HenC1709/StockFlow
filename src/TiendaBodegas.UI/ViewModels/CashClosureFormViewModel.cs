@@ -23,6 +23,14 @@ public partial class CashClosureFormViewModel : ObservableObject
     private bool _isInitializing;
     private decimal _parsedOpeningFloat;
     private decimal? _parsedCountedCash;
+    private string _pendingOperationId = Guid.NewGuid().ToString("N");
+    private RegisterCashClosureRequest? _uncertainClosureRequest;
+
+    /// <summary>Stable operation key preserved across retries for the current cash closure intent.</summary>
+    public string PendingOperationId => _pendingOperationId;
+
+    /// <summary>Indicates whether the last submission failed with an unknown outcome and must be retried with the same key.</summary>
+    public bool HasUncertainPendingOperation => _uncertainClosureRequest != null;
 
     [ObservableProperty]
     private string _currencyCode = "USD";
@@ -238,37 +246,61 @@ public partial class CashClosureFormViewModel : ObservableObject
 
     partial void OnOpeningFloatTextChanged(string value)
     {
+        if (!_isInitializing && _uncertainClosureRequest == null)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
         ValidateOpeningFloat();
         NotifyLiveCashChanged();
     }
 
     partial void OnCountedCashTextChanged(string value)
     {
+        if (!_isInitializing && _uncertainClosureRequest == null)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
         ValidateCountedCash();
         NotifyLiveCashChanged();
+    }
+
+    partial void OnNotesChanged(string value)
+    {
+        if (!_isInitializing && _uncertainClosureRequest == null)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
     }
 
     /// <summary>Recalculates the shift window and live payment totals up to the current timestamp.</summary>
     [RelayCommand]
     public void RefreshPreview()
     {
+        if (_uncertainClosureRequest == null)
+            _pendingOperationId = Guid.NewGuid().ToString("N");
+
         ErrorMessage = string.Empty;
         IsLoading = true;
         try
         {
             ValidateOpeningFloat();
-            var employeeGuid = SelectedEmployee?.UserGuid ?? _authService?.CurrentUser?.UserGuid;
-            var now = DateTime.Now;
-            var suggestedStart = _cashClosureService.GetSuggestedPeriodStart(employeeGuid, now);
-            PeriodStart = suggestedStart;
-            PeriodEnd = now;
+            Guid? employeeGuid;
+            if (_uncertainClosureRequest != null)
+            {
+                // Preserve the exact uncertain period and identity so reloading never abandons a pending closure.
+                employeeGuid = _uncertainClosureRequest.EmployeeGuid;
+                PeriodStart = _uncertainClosureRequest.PeriodStart;
+                PeriodEnd = _uncertainClosureRequest.PeriodEnd;
+            }
+            else
+            {
+                employeeGuid = SelectedEmployee?.UserGuid ?? _authService?.CurrentUser?.UserGuid;
+                var now = DateTime.Now;
+                var suggestedStart = _cashClosureService.GetSuggestedPeriodStart(employeeGuid, now);
+                PeriodStart = suggestedStart;
+                PeriodEnd = now;
+            }
 
             Preview = _cashClosureService.PreviewClosure(new CashClosurePreviewRequest(
                 EmployeeGuid: employeeGuid,
                 PeriodStart: PeriodStart,
                 PeriodEnd: PeriodEnd,
-                OpeningFloat: _parsedOpeningFloat,
-                CountedCash: _parsedCountedCash));
+                OpeningFloat: _uncertainClosureRequest?.OpeningFloat ?? _parsedOpeningFloat,
+                CountedCash: _uncertainClosureRequest?.CountedCash ?? _parsedCountedCash));
 
             if (!string.IsNullOrWhiteSpace(Preview.CurrencyCode))
                 CurrencyCode = Preview.CurrencyCode;
@@ -290,24 +322,38 @@ public partial class CashClosureFormViewModel : ObservableObject
     public void ConfirmClosure()
     {
         ErrorMessage = string.Empty;
-        ValidateOpeningFloat();
-        ValidateCountedCash(requireValue: true);
-        NotifyLiveCashChanged();
-
-        if (!CanSubmit)
-            return;
-
-        IsLoading = true;
-        try
+        RegisterCashClosureRequest request;
+        if (_uncertainClosureRequest != null)
         {
+            request = _uncertainClosureRequest;
+        }
+        else
+        {
+            ValidateOpeningFloat();
+            ValidateCountedCash(requireValue: true);
+            NotifyLiveCashChanged();
+
+            if (!CanSubmit)
+                return;
+
             var employeeGuid = SelectedEmployee?.UserGuid ?? _authService?.CurrentUser?.UserGuid;
-            SavedClosure = _cashClosureService.RegisterClosure(new RegisterCashClosureRequest(
+            request = new RegisterCashClosureRequest(
                 EmployeeGuid: employeeGuid,
                 PeriodStart: PeriodStart,
                 PeriodEnd: PeriodEnd,
                 OpeningFloat: _parsedOpeningFloat,
                 CountedCash: _parsedCountedCash!.Value,
-                Notes: Notes));
+                Notes: Notes,
+                OperationId: _pendingOperationId);
+        }
+
+        IsLoading = true;
+        try
+        {
+            SavedClosure = _cashClosureService.RegisterClosure(request);
+
+            _uncertainClosureRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
 
             if (PrintTicketAfterSave && _printerService != null)
             {
@@ -323,9 +369,16 @@ public partial class CashClosureFormViewModel : ObservableObject
 
             RequestClose?.Invoke(true);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or UnauthorizedAccessException)
         {
+            _uncertainClosureRequest = null;
+            _pendingOperationId = Guid.NewGuid().ToString("N");
             ErrorMessage = ex.Message;
+        }
+        catch (Exception)
+        {
+            _uncertainClosureRequest = request;
+            ErrorMessage = "No se pudo confirmar si el cierre de caja se registró. Reintente confirmar para verificar o completar sin duplicar.";
         }
         finally
         {

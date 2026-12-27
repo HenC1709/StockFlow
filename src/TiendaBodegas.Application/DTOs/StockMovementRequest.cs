@@ -18,4 +18,8 @@ public sealed record StockMovementRequest(
     string CustomerPhone = "",
     DateTime? CreditDueDate = null,
     int CreditInstallmentCount = 1,
-    InstallmentFrequency CreditInstallmentFrequency = InstallmentFrequency.Monthly);
+    InstallmentFrequency CreditInstallmentFrequency = InstallmentFrequency.Monthly,
+    decimal? ExpectedUnitPrice = null,
+    int? ExpectedProductVersion = null,
+    string? ExpectedCurrencyCode = null,
+    string? OperationId = null);
