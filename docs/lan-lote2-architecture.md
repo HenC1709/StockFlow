@@ -55,7 +55,13 @@ Sin credencial individual de dispositivo validada por el servidor, el emparejami
 - El período de gracia de 5 segundos es un objetivo operativo, no una garantía absoluta de terminación de transacciones.
 - La restauración coordinará operaciones activas, bloqueará nuevas operaciones e invalidará todas las sesiones remotas.
 
-### L2-D05: Revocación concurrente (Reservado a Fases B/C)
+### L2-D05: Revocación concurrente (Implementación base en Fase B / L2-B-F; cierre completo en Fase C)
 
-- La emisión de sesiones remotas deberá ser segura frente a desactivaciones, restablecimientos de contraseña y revocaciones concurrentes (sincronización explícita entre verificación/emisión/revocación, no confianza ciega en `ConcurrentDictionary`).
-- Las Fases B y C incluirán pruebas deterministas de estas condiciones de carrera.
+- La emisión de sesiones remotas utiliza `ICredentialAuthenticator.AuthorizeSessionIssuance(...)`, que revalida el usuario persistido y la huella de credenciales dentro de `BEGIN IMMEDIATE` y verifica la revisión en memoria en orden estricto de bloqueos (`SQLite BEGIN IMMEDIATE` -> `SecurityRevisionTracker._sync`), sin mantener bloqueos durante PBKDF2, HTTP ni `Dispatcher`.
+- Las notificaciones de revocación se registran mediante `IUnitOfWork.RegisterPostCommitAction(...)`, garantizando que solo se disparen tras el commit efectivo de la transacción propietaria y nunca tras un rollback exterior.
+
+## 3. Pendientes explícitamente conservados para fases posteriores
+
+- **Fase C (Coordinación efectiva de sesiones):** integrar `LanSessionStore` con `ICredentialAuthenticator.AuthorizeSessionIssuance(...)`, `RemoteRequestAuthService.EnsureActiveSessionUser()` y `ISessionRevocationSink` para acreditar de extremo a extremo la emisión, revalidación y revocación de tokens opacos sobre solicitudes HTTP reales.
+- **Fase C/D (Interbloqueos con Dispatcher, apagado y restauración):** evitar interbloqueos entre el `Dispatcher` de WPF (incluyendo el despacho de `SettingsChanged`), el apagado ordenado de Kestrel y la restauración de respaldos (`L2-D04`).
+- **Lote 3 (Respaldo preventivo en conversión remota de moneda):** resolver la autorización del respaldo preventivo invocado durante conversiones de moneda remotas en `SettingsManager.UpdateSettingsAsync` sin depender de la sesión WPF local del anfitrión.

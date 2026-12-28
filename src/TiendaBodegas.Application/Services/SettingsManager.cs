@@ -24,14 +24,17 @@ public class SettingsManager : ISettingsService
     private readonly IAuthService? _authService;
     private readonly IDatabaseBackupService? _backupService;
     private readonly ICustomerCreditRepository? _customerCreditRepository;
-    private readonly object _restoreSync = new();
-    private CancellationTokenSource _restoreCts = new();
-    private long _restoreGeneration;
+    private readonly ISettingsRuntimeCoordinator _runtimeCoordinator;
+    private readonly bool _allowLocalThemeMutation;
 
     /// <summary>
-    /// Raised whenever settings are persisted successfully.
+    /// Raised whenever settings are persisted successfully (delegated to the shared runtime coordinator).
     /// </summary>
-    public event Action<AppSettings>? SettingsChanged;
+    public event Action<AppSettings>? SettingsChanged
+    {
+        add => _runtimeCoordinator.SettingsChanged += value;
+        remove => _runtimeCoordinator.SettingsChanged -= value;
+    }
 
     /// <summary>
     /// Initializes a new instance of <see cref="SettingsManager"/>.
@@ -46,7 +49,9 @@ public class SettingsManager : ISettingsService
         IStoreCreditRepository? storeCreditRepository = null,
         IAuthService? authService = null,
         IDatabaseBackupService? backupService = null,
-        ICustomerCreditRepository? customerCreditRepository = null)
+        ICustomerCreditRepository? customerCreditRepository = null,
+        ISettingsRuntimeCoordinator? runtimeCoordinator = null,
+        bool allowLocalThemeMutation = true)
     {
         _settingsRepository = settingsRepository;
         _productRepository = productRepository;
@@ -58,30 +63,11 @@ public class SettingsManager : ISettingsService
         _authService = authService;
         _backupService = backupService;
         _customerCreditRepository = customerCreditRepository;
-
-        if (backupService != null)
-            backupService.DatabaseRestored += OnDatabaseRestored;
+        _runtimeCoordinator = runtimeCoordinator ?? new SettingsRuntimeCoordinator(backupService);
+        _allowLocalThemeMutation = allowLocalThemeMutation;
     }
 
-    private void OnDatabaseRestored()
-    {
-        Interlocked.Increment(ref _restoreGeneration);
-        CancellationTokenSource previous;
-        lock (_restoreSync)
-        {
-            previous = _restoreCts;
-            _restoreCts = new CancellationTokenSource();
-        }
-
-        previous.Cancel();
-        previous.Dispose();
-    }
-
-    private CancellationToken GetRestoreToken()
-    {
-        lock (_restoreSync)
-            return _restoreCts.Token;
-    }
+    private CancellationToken GetRestoreToken() => _runtimeCoordinator.GetRestoreToken();
 
     /// <summary>
     /// Retrieves the current application settings.
@@ -90,9 +76,13 @@ public class SettingsManager : ISettingsService
 
     /// <summary>
     /// Persists only the visual theme preference without modifying business configuration.
+    /// Blocked in remote scopes so remote clients never alter the host desktop theme.
     /// </summary>
     public AppSettings UpdateThemeMode(string themeMode)
     {
+        if (!_allowLocalThemeMutation)
+            throw new InvalidOperationException("La preferencia de tema visual es local de cada equipo y no puede modificarse remotamente.");
+
         if (string.IsNullOrWhiteSpace(themeMode) || !ThemeModes.IsValid(themeMode.Trim()))
             throw new ArgumentException("El tema seleccionado no es válido.", nameof(themeMode));
 
@@ -103,7 +93,7 @@ public class SettingsManager : ISettingsService
             return _settingsRepository.Get();
         });
 
-        SettingsChanged?.Invoke(settings);
+        _runtimeCoordinator.PublishSettingsChanged(settings);
         return settings;
     }
 
@@ -193,7 +183,7 @@ public class SettingsManager : ISettingsService
                 businessName,
                 targetCurrency,
                 defaultLowStockThreshold,
-                themeMode,
+                _allowLocalThemeMutation ? themeMode : null,
                 shippingBaseFee,
                 shippingRatePerKm,
                 shippingRatePerMinute,
@@ -205,7 +195,7 @@ public class SettingsManager : ISettingsService
             return current;
         });
 
-        SettingsChanged?.Invoke(settings);
+        _runtimeCoordinator.PublishSettingsChanged(settings);
         return settings;
     }
 
@@ -273,7 +263,7 @@ public class SettingsManager : ISettingsService
             addiCommissionPercent,
             sistecreditoCommissionPercent);
 
-        var restoreGenerationBeforeAwait = Volatile.Read(ref _restoreGeneration);
+        var restoreGenerationBeforeAwait = _runtimeCoordinator.CurrentRestoreGeneration;
         var initialUserGuid = _authService?.CurrentUser?.UserGuid;
         var initialSettings = _settingsRepository.Get();
         if (expectedVersion.HasValue && initialSettings.Version != expectedVersion.Value)
@@ -325,7 +315,7 @@ public class SettingsManager : ISettingsService
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (Volatile.Read(ref _restoreGeneration) != restoreGenerationBeforeAwait)
+            if (_runtimeCoordinator.CurrentRestoreGeneration != restoreGenerationBeforeAwait)
             {
                 throw new OperationCanceledException(
                     "Se restauró una copia de seguridad mientras se guardaban los ajustes. Operación cancelada para proteger los datos restaurados.");
@@ -356,10 +346,12 @@ public class SettingsManager : ISettingsService
                     "La moneda base cambió mientras se consultaba la tasa de cambio. Intente guardar nuevamente.");
             }
 
-            // Preserve a theme toggle committed concurrently while awaiting the exchange rate.
-            var resolvedThemeMode = !string.Equals(settings.ThemeMode, initialThemeMode, StringComparison.OrdinalIgnoreCase)
-                ? settings.ThemeMode
-                : themeMode;
+            // Preserve host theme when invoked remotely or when a local theme toggle committed concurrently.
+            var resolvedThemeMode = !_allowLocalThemeMutation
+                ? null
+                : !string.Equals(settings.ThemeMode, initialThemeMode, StringComparison.OrdinalIgnoreCase)
+                    ? settings.ThemeMode
+                    : themeMode;
 
             var convertedProductsCount = 0;
             var resolvedBaseFee = shippingBaseFee;
@@ -480,7 +472,7 @@ public class SettingsManager : ISettingsService
                 ConvertedProductsCount: convertedProductsCount);
         });
 
-        SettingsChanged?.Invoke(result.Settings);
+        _runtimeCoordinator.PublishSettingsChanged(result.Settings);
         return result;
     }
 
@@ -516,7 +508,7 @@ public class SettingsManager : ISettingsService
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (Volatile.Read(ref _restoreGeneration) != restoreGenerationBeforeAwait)
+        if (_runtimeCoordinator.CurrentRestoreGeneration != restoreGenerationBeforeAwait)
         {
             throw new OperationCanceledException(
                 "Se restauró una copia de seguridad mientras se guardaban los ajustes. Operación cancelada para proteger los datos restaurados.");

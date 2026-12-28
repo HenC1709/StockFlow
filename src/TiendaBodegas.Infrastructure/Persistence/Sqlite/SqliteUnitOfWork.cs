@@ -22,4 +22,7 @@ public sealed class SqliteUnitOfWork : IUnitOfWork
 
     /// <inheritdoc />
     public T ExecuteInTransaction<T>(Func<T> work) => _context.ExecuteInTransaction(work);
+
+    /// <inheritdoc />
+    public void RegisterPostCommitAction(Action action) => _context.RegisterPostCommitAction(action);
 }

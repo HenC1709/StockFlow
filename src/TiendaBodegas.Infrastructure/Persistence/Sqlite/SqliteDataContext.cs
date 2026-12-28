@@ -10,7 +10,10 @@ namespace TiendaBodegas.Infrastructure.Persistence.Sqlite;
 /// </summary>
 public class SqliteDataContext : IDisposable
 {
-    private sealed record AmbientTransaction(SqliteConnection Connection, SqliteTransaction Transaction);
+    private sealed record AmbientTransaction(
+        SqliteConnection Connection,
+        SqliteTransaction Transaction,
+        List<Action> PostCommitActions);
 
     private readonly object _schemaLock = new();
     private readonly AsyncLocal<AmbientTransaction?> _ambientTransaction = new();
@@ -107,12 +110,15 @@ public class SqliteDataContext : IDisposable
 
         using var connection = CreateRawOpenConnection();
         using var transaction = connection.BeginTransaction(IsolationLevel.Serializable, deferred: false);
-        _ambientTransaction.Value = new AmbientTransaction(connection, transaction);
+        var postCommitActions = new List<Action>();
+        _ambientTransaction.Value = new AmbientTransaction(connection, transaction, postCommitActions);
+        var committed = false;
 
         try
         {
             var result = work();
             transaction.Commit();
+            committed = true;
             return result;
         }
         catch
@@ -131,7 +137,27 @@ public class SqliteDataContext : IDisposable
         finally
         {
             _ambientTransaction.Value = null;
+            if (committed && postCommitActions.Count > 0)
+            {
+                foreach (var postCommitAction in postCommitActions)
+                    postCommitAction();
+            }
         }
+    }
+
+    /// <summary>
+    /// Defers <paramref name="action"/> until the owning outermost transaction commits (discarding it on rollback),
+    /// or runs it immediately when no transaction is active.
+    /// </summary>
+    public void RegisterPostCommitAction(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        var ambient = _ambientTransaction.Value;
+        if (ambient != null)
+            ambient.PostCommitActions.Add(action);
+        else
+            action();
     }
 
     /// <summary>

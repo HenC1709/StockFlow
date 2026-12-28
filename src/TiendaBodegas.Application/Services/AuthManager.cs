@@ -10,9 +10,9 @@ namespace TiendaBodegas.Application.Services;
 
 /// <summary>
 /// Authentication and user-management service enforcing credential rules, single-employer role checks,
-/// high-entropy master recovery keys, and session state.
+/// high-entropy master recovery keys, and local WPF desktop session state.
 /// </summary>
-public sealed partial class AuthManager : IAuthService, IUserService
+public sealed partial class AuthManager : IAuthService, IUserService, ICredentialAuthenticator
 {
     /// <summary>Minimum required password length for local user accounts.</summary>
     public const int MinPasswordLength = 8;
@@ -31,6 +31,9 @@ public sealed partial class AuthManager : IAuthService, IUserService
     private readonly IUserRepository _users;
     private readonly IPasswordHasher _hasher;
     private readonly IUnitOfWork? _unitOfWork;
+    private readonly ISessionRevocationSink? _revocationSink;
+    private readonly IAppLogger? _logger;
+    private readonly UserManagementManager _userManagement;
     private readonly string _dataDirectory;
     private readonly Func<DateTime> _utcNow;
     private readonly string _dummyHash;
@@ -44,18 +47,22 @@ public sealed partial class AuthManager : IAuthService, IUserService
     public User? CurrentUser { get; private set; }
 
     /// <summary>
-    /// Initializes the service with its repository, password hasher, local data directory, and optional clock.
+    /// Initializes the service with its repository, password hasher, local data directory, and optional clock/revocation sink.
     /// </summary>
     public AuthManager(
         IUserRepository users,
         IPasswordHasher hasher,
         string? dataDirectory = null,
         Func<DateTime>? utcNow = null,
-        IUnitOfWork? unitOfWork = null)
+        IUnitOfWork? unitOfWork = null,
+        ISessionRevocationSink? revocationSink = null,
+        IAppLogger? logger = null)
     {
         _users = users;
         _hasher = hasher;
         _unitOfWork = unitOfWork;
+        _revocationSink = revocationSink;
+        _logger = logger;
         _dataDirectory = string.IsNullOrWhiteSpace(dataDirectory)
             ? Path.Combine(Path.GetTempPath(), "StockFlow")
             : dataDirectory;
@@ -63,8 +70,46 @@ public sealed partial class AuthManager : IAuthService, IUserService
         _dummyHash = _hasher is Pbkdf2PasswordHasher pbkdf2
             ? pbkdf2.CreateConstantWorkDummyHash()
             : _hasher.Hash("stockflow-constant-work-sentinel");
+        _userManagement = new UserManagementManager(
+            _users,
+            _hasher,
+            this,
+            _unitOfWork,
+            _revocationSink,
+            _logger,
+            _utcNow);
 
         CleanupLegacyRecoveryFile();
+    }
+
+    /// <summary>Computes a non-reversible SHA-256 fingerprint of a persisted password hash for session credential binding.</summary>
+    public static string ComputePasswordHashFingerprint(string passwordHash)
+    {
+        if (string.IsNullOrWhiteSpace(passwordHash))
+            return string.Empty;
+
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(passwordHash)));
+    }
+
+    /// <summary>Verifies a persisted password hash against a session credential fingerprint in constant time.</summary>
+    public static bool VerifyPasswordHashFingerprint(string passwordHash, string expectedFingerprint)
+    {
+        if (string.IsNullOrWhiteSpace(passwordHash) || string.IsNullOrWhiteSpace(expectedFingerprint))
+            return false;
+
+        var actualBytes = SHA256.HashData(Encoding.UTF8.GetBytes(passwordHash));
+        byte[] expectedBytes;
+        try
+        {
+            expectedBytes = Convert.FromHexString(expectedFingerprint.Trim());
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        return actualBytes.Length == expectedBytes.Length
+            && CryptographicOperations.FixedTimeEquals(actualBytes, expectedBytes);
     }
 
     /// <inheritdoc />
@@ -73,7 +118,7 @@ public sealed partial class AuthManager : IAuthService, IUserService
     /// <inheritdoc />
     public User RegisterInitialAdministrator(string username, string displayName, string password)
     {
-        var user = BuildUser(username, displayName, password, UserRole.Administrator, isOwner: true);
+        var user = BuildUser(_users, _hasher, username, displayName, password, UserRole.Administrator, isOwner: true);
         var recoveryKey = GenerateMasterRecoveryKey();
         user.SetRecoveryKeyHash(_hasher.Hash(NormalizeRecoveryKey(recoveryKey)));
 
@@ -104,7 +149,7 @@ public sealed partial class AuthManager : IAuthService, IUserService
     }
 
     /// <inheritdoc />
-    public User Login(string username, string password)
+    public CredentialAuthenticationResult AuthenticateCredentials(string username, string password)
     {
         var now = _utcNow();
         var user = string.IsNullOrWhiteSpace(username) ? null : _users.GetByUsername(username.Trim());
@@ -117,6 +162,7 @@ public sealed partial class AuthManager : IAuthService, IUserService
                 $"Demasiados intentos fallidos. Esta cuenta está bloqueada temporalmente; intente nuevamente en {remainingMinutes} minuto(s).");
         }
 
+        // Run PBKDF2 outside SQLite write locks to preserve Lote 0 concurrency guarantees.
         var hash = user?.PasswordHash ?? _dummyHash;
         var valid = _hasher.Verify(password ?? string.Empty, hash);
 
@@ -148,23 +194,100 @@ public sealed partial class AuthManager : IAuthService, IUserService
         if (!user.IsActive)
             throw new InvalidOperationException("La cuenta está desactivada. Contacte a un administrador.");
 
-        var authenticatedUser = user;
-        if (user.FailedLoginAttempts > 0 || user.LoginLockedUntilUtc.HasValue)
+        // Authoritative post-PBKDF2 consistency point serialized via BEGIN IMMEDIATE (closes L2-D05 login-vs-revocation races).
+        return ExecuteInTransaction(() =>
         {
-            authenticatedUser = ExecuteInTransaction(() =>
-            {
-                var latest = _users.GetByGuid(user.UserGuid);
-                if (latest == null || !latest.IsActive)
-                    throw new InvalidOperationException("La cuenta está desactivada. Contacte a un administrador.");
+            var latest = _users.GetByGuid(user.UserGuid)
+                ?? throw new InvalidOperationException(InvalidCredentialsMessage);
 
+            if (!latest.IsActive)
+                throw new InvalidOperationException("La cuenta está desactivada. Contacte a un administrador.");
+
+            if (latest.IsLoginLocked(now))
+            {
+                var remainingMinutes = Math.Max(1, (int)Math.Ceiling((latest.LoginLockedUntilUtc!.Value - now).TotalMinutes));
+                throw new InvalidOperationException(
+                    $"Demasiados intentos fallidos. Esta cuenta está bloqueada temporalmente; intente nuevamente en {remainingMinutes} minuto(s).");
+            }
+
+            if (!string.Equals(latest.PasswordHash, hash, StringComparison.Ordinal))
+                throw new InvalidOperationException(InvalidCredentialsMessage);
+
+            if (latest.FailedLoginAttempts > 0 || latest.LoginLockedUntilUtc.HasValue)
+            {
                 latest.ResetLoginLockout();
                 _users.Update(latest);
-                return latest;
-            });
-        }
+            }
 
-        SetCurrent(authenticatedUser);
-        return authenticatedUser;
+            var securityRevision = _revocationSink?.GetUserSecurityRevision(latest.UserGuid) ?? 0L;
+            var passwordFingerprint = ComputePasswordHashFingerprint(latest.PasswordHash);
+            return new CredentialAuthenticationResult(latest, passwordFingerprint, securityRevision);
+        });
+    }
+
+    /// <inheritdoc />
+    public User AuthorizeSessionIssuance(
+        CredentialAuthenticationResult authenticationResult,
+        Action<User>? commitSessionRegistration = null)
+    {
+        ArgumentNullException.ThrowIfNull(authenticationResult);
+        if (authenticationResult.User == null || authenticationResult.User.UserGuid == Guid.Empty)
+            throw new ArgumentException("El resultado de autenticación no contiene un usuario válido.", nameof(authenticationResult));
+
+        var now = _utcNow();
+        var userGuid = authenticationResult.User.UserGuid;
+
+        // Strict lock order: Lock 1 (SQLite BEGIN IMMEDIATE) -> Lock 2 (SecurityRevisionTracker._sync).
+        // Closes L2-B-F01 even if SQLite committed a deactivation/password reset before the revocation sink ran or if the sink threw.
+        return ExecuteInTransaction(() =>
+        {
+            var latest = _users.GetByGuid(userGuid)
+                ?? throw new InvalidOperationException("La cuenta del usuario ya no existe. Inicie sesión nuevamente.");
+
+            if (!latest.IsActive)
+                throw new InvalidOperationException("La cuenta está desactivada. Contacte a un administrador.");
+
+            if (latest.IsLoginLocked(now))
+            {
+                var remainingMinutes = Math.Max(1, (int)Math.Ceiling((latest.LoginLockedUntilUtc!.Value - now).TotalMinutes));
+                throw new InvalidOperationException(
+                    $"Demasiados intentos fallidos. Esta cuenta está bloqueada temporalmente; intente nuevamente en {remainingMinutes} minuto(s).");
+            }
+
+            if (!VerifyPasswordHashFingerprint(latest.PasswordHash, authenticationResult.PasswordHashFingerprint))
+                throw new InvalidOperationException("Las credenciales de la cuenta cambiaron. Inicie sesión nuevamente.");
+
+            if (_revocationSink is SecurityRevisionTracker tracker)
+            {
+                var accepted = tracker.TryExecuteIfRevisionMatches(
+                    latest.UserGuid,
+                    authenticationResult.SecurityRevision,
+                    () => commitSessionRegistration?.Invoke(latest));
+
+                if (!accepted)
+                    throw new InvalidOperationException("El estado de seguridad de la cuenta cambió concurrentemente. Inicie sesión nuevamente.");
+            }
+            else
+            {
+                if (_revocationSink != null
+                    && _revocationSink.GetUserSecurityRevision(latest.UserGuid) != authenticationResult.SecurityRevision)
+                {
+                    throw new InvalidOperationException("El estado de seguridad de la cuenta cambió concurrentemente. Inicie sesión nuevamente.");
+                }
+
+                commitSessionRegistration?.Invoke(latest);
+            }
+
+            return latest;
+        });
+    }
+
+    /// <inheritdoc />
+    public User Login(string username, string password)
+    {
+        var authenticated = AuthenticateCredentials(username, password);
+        SetCurrent(authenticated.User);
+        return authenticated.User;
     }
 
     /// <inheritdoc />
@@ -312,116 +435,54 @@ public sealed partial class AuthManager : IAuthService, IUserService
             latestAdmin.SetRecoveryKeyHash(newRecoveryHash);
             latestAdmin.ResetLoginLockout();
             _users.Update(latestAdmin);
+
+            var adminGuid = latestAdmin.UserGuid;
+            RegisterPostCommit(() => NotifyRevocationSafely(new SessionRevocationNotification(
+                adminGuid,
+                SessionRevocationReason.AdminRecoveryPasswordReset,
+                _utcNow())));
         });
 
         return rotatedKey;
     }
 
     /// <inheritdoc />
-    public IReadOnlyList<User> GetUsers()
-    {
-        RequireAdministrator();
-        return _users.GetAll().OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase).ToList();
-    }
+    public IReadOnlyList<User> GetUsers() => _userManagement.GetUsers();
 
     /// <inheritdoc />
-    public User CreateUser(string username, string displayName, string password, UserRole role = UserRole.Seller)
-    {
-        RequireAdministrator();
-
-        if (role == UserRole.Administrator)
-            throw new InvalidOperationException("El rol de administrador es exclusivo del empleador titular creado en la configuración inicial.");
-
-        var user = BuildUser(username, displayName, password, role);
-        return ExecuteInTransaction(() =>
-        {
-            RequireAdministrator();
-            if (_users.GetByUsername(user.Username) != null)
-                throw new InvalidOperationException("Ya existe un usuario con ese nombre.");
-
-            _users.Add(user);
-            return user;
-        });
-    }
+    public User CreateUser(string username, string displayName, string password, UserRole role = UserRole.Seller) =>
+        _userManagement.CreateUser(username, displayName, password, role);
 
     /// <inheritdoc />
-    public void SetActive(int userId, bool isActive)
-    {
-        RequireAdministrator();
-        ExecuteInTransaction(() =>
-        {
-            var actor = RequireAdministrator();
-            var user = _users.GetById(userId) ?? throw new InvalidOperationException("El usuario no existe.");
-
-            if (!isActive)
-            {
-                if (actor.Id == user.Id)
-                    throw new InvalidOperationException("No puede desactivar su propia cuenta.");
-
-                if (user.Role == UserRole.Administrator
-                    && user.IsActive
-                    && _users.GetAll().Count(u => u.Role == UserRole.Administrator && u.IsActive) <= 1)
-                {
-                    throw new InvalidOperationException("Debe existir al menos un administrador activo.");
-                }
-            }
-
-            user.SetActive(isActive);
-            _users.Update(user);
-        });
-    }
+    public void SetActive(int userId, bool isActive) =>
+        _userManagement.SetActive(userId, isActive);
 
     /// <inheritdoc />
-    public void ResetPassword(int userId, string newPassword)
-    {
-        RequireAdministrator();
-        ValidatePassword(newPassword);
-        var passwordHash = _hasher.Hash(newPassword);
-
-        ExecuteInTransaction(() =>
-        {
-            RequireAdministrator();
-            var user = _users.GetById(userId) ?? throw new InvalidOperationException("El usuario no existe.");
-            user.SetPasswordHash(passwordHash);
-            user.ResetLoginLockout();
-            _users.Update(user);
-        });
-    }
+    public void ResetPassword(int userId, string newPassword) =>
+        _userManagement.ResetPassword(userId, newPassword);
 
     /// <inheritdoc />
-    public bool HasAdminRecoveryKey()
-    {
-        var actor = RequireAdministrator();
-        var admin = _users.GetById(actor.Id) ?? actor;
-        return admin.HasRecoveryKey;
-    }
+    public bool HasAdminRecoveryKey() =>
+        _userManagement.HasAdminRecoveryKey();
 
     /// <inheritdoc />
     public string RotateAdminRecoveryKey()
     {
-        RequireAdministrator();
-        var recoveryKey = GenerateMasterRecoveryKey();
-        var keyHash = _hasher.Hash(NormalizeRecoveryKey(recoveryKey));
-
-        var updatedAdmin = ExecuteInTransaction(() =>
+        var recoveryKey = _userManagement.RotateAdminRecoveryKey();
+        if (CurrentUser != null)
         {
-            var actor = RequireAdministrator();
-            var admin = _users.GetById(actor.Id)
-                ?? throw new InvalidOperationException("No se encontró la cuenta del administrador.");
+            var refreshed = _users.GetByGuid(CurrentUser.UserGuid);
+            if (refreshed != null)
+                CurrentUser = refreshed;
+        }
 
-            admin.SetRecoveryKeyHash(keyHash);
-            _users.Update(admin);
-            return admin;
-        });
-
-        CurrentUser = updatedAdmin;
         return recoveryKey;
     }
 
     /// <summary>
     /// Formats a 140-bit master recovery key into 7 groups of 4 unambiguous Base32 characters.
     /// </summary>
-    private static string GenerateMasterRecoveryKey()
+    internal static string GenerateMasterRecoveryKey()
     {
         var totalLength = RecoveryKeyGroupCount * RecoveryKeyGroupLength;
         var builder = new StringBuilder(totalLength + RecoveryKeyGroupCount - 1);
@@ -437,7 +498,7 @@ public sealed partial class AuthManager : IAuthService, IUserService
         return builder.ToString();
     }
 
-    private static string NormalizeRecoveryKey(string recoveryKey)
+    internal static string NormalizeRecoveryKey(string recoveryKey)
     {
         var builder = new StringBuilder(recoveryKey.Length);
         foreach (var ch in recoveryKey)
@@ -469,7 +530,14 @@ public sealed partial class AuthManager : IAuthService, IUserService
 
     private string GetRememberedUserPath() => Path.Combine(_dataDirectory, "last-user.txt");
 
-    private User BuildUser(string username, string displayName, string password, UserRole role, bool isOwner = false)
+    internal static User BuildUser(
+        IUserRepository users,
+        IPasswordHasher hasher,
+        string username,
+        string displayName,
+        string password,
+        UserRole role,
+        bool isOwner = false)
     {
         if (string.IsNullOrWhiteSpace(username) || !UsernamePattern().IsMatch(username.Trim()))
             throw new InvalidOperationException("El usuario debe tener entre 3 y 30 caracteres (letras, números, punto, guion o guion bajo).");
@@ -479,13 +547,13 @@ public sealed partial class AuthManager : IAuthService, IUserService
 
         ValidatePassword(password);
 
-        if (_users.GetByUsername(username.Trim()) != null)
+        if (users.GetByUsername(username.Trim()) != null)
             throw new InvalidOperationException("Ya existe un usuario con ese nombre.");
 
-        return new User(username, displayName, _hasher.Hash(password), role, isOwner: isOwner);
+        return new User(username, displayName, hasher.Hash(password), role, isOwner: isOwner);
     }
 
-    private static void ValidatePassword(string? password)
+    internal static void ValidatePassword(string? password)
     {
         if (string.IsNullOrWhiteSpace(password) || password.Trim().Length < MinPasswordLength)
             throw new InvalidOperationException($"La contraseña debe tener al menos {MinPasswordLength} caracteres.");
@@ -497,13 +565,29 @@ public sealed partial class AuthManager : IAuthService, IUserService
             throw new InvalidOperationException("La contraseña es demasiado simple. Use una combinación más variada de caracteres.");
     }
 
-    private User RequireAdministrator()
+    private void RegisterPostCommit(Action action)
     {
-        var active = EnsureActiveSessionUser();
-        if (active is not { Role: UserRole.Administrator })
-            throw new InvalidOperationException("Solo un administrador puede gestionar usuarios.");
+        if (_unitOfWork != null)
+            _unitOfWork.RegisterPostCommitAction(action);
+        else
+            action();
+    }
 
-        return active;
+    private void NotifyRevocationSafely(SessionRevocationNotification notification)
+    {
+        if (_revocationSink == null)
+            return;
+
+        try
+        {
+            _revocationSink.NotifyUserSecurityChanged(notification);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error(
+                $"Error al notificar revocación de sesión ({notification.Reason}) para UserGuid={notification.UserGuid:D}; el cambio persistido permanece confirmado.",
+                ex);
+        }
     }
 
     private void ExecuteInTransaction(Action work)
