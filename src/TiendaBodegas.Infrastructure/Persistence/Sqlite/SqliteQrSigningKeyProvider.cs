@@ -1,8 +1,8 @@
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using TiendaBodegas.Application.Interfaces;
+using TiendaBodegas.Infrastructure.Security;
 
 namespace TiendaBodegas.Infrastructure.Persistence.Sqlite;
 
@@ -17,7 +17,6 @@ public sealed class SqliteQrSigningKeyProvider : IQrSigningKeyProvider
 
     private const int KeyLengthBytes = 32;
     private const string DpapiPrefix = "DPAPI:";
-    private const int CryptProtectUiForbidden = 0x01;
     private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("StockFlow.QrHmacSha256.v1");
 
     private readonly SqliteDataContext _context;
@@ -109,7 +108,7 @@ public sealed class SqliteQrSigningKeyProvider : IQrSigningKeyProvider
         if (!OperatingSystem.IsWindows())
             return Convert.ToHexString(rawKey);
 
-        var protectedBytes = DpapiProtect(rawKey, DpapiEntropy);
+        var protectedBytes = WindowsDpapiProtector.Protect(rawKey, DpapiEntropy);
         return DpapiPrefix + Convert.ToBase64String(protectedBytes);
     }
 
@@ -122,7 +121,7 @@ public sealed class SqliteQrSigningKeyProvider : IQrSigningKeyProvider
                 throw new PlatformNotSupportedException("La clave QR protegida con DPAPI solo puede descifrarse en Windows.");
 
             var protectedBytes = Convert.FromBase64String(storedValue[DpapiPrefix.Length..]);
-            var key = DpapiUnprotect(protectedBytes, DpapiEntropy);
+            var key = WindowsDpapiProtector.Unprotect(protectedBytes, DpapiEntropy);
             if (key.Length != KeyLengthBytes)
             {
                 CryptographicOperations.ZeroMemory(key);
@@ -164,117 +163,4 @@ public sealed class SqliteQrSigningKeyProvider : IQrSigningKeyProvider
         command.Parameters.AddWithValue("@SecretHex", protectedSecret);
         command.ExecuteNonQuery();
     }
-
-    private static byte[] DpapiProtect(byte[] plaintext, byte[] entropy)
-    {
-        var inputBlob = CreateBlob(plaintext);
-        var entropyBlob = CreateBlob(entropy);
-        DataBlob outputBlob = default;
-        try
-        {
-            if (!CryptProtectData(ref inputBlob, null, ref entropyBlob, nint.Zero, nint.Zero, CryptProtectUiForbidden, out outputBlob))
-                throw new CryptographicException(Marshal.GetLastWin32Error());
-
-            var result = new byte[outputBlob.cbData];
-            Marshal.Copy(outputBlob.pbData, result, 0, outputBlob.cbData);
-            return result;
-        }
-        finally
-        {
-            FreeManagedBlob(ref inputBlob, zeroMemory: true);
-            FreeManagedBlob(ref entropyBlob, zeroMemory: false);
-            FreeLocalBlob(ref outputBlob, zeroMemory: false);
-        }
-    }
-
-    private static byte[] DpapiUnprotect(byte[] ciphertext, byte[] entropy)
-    {
-        var inputBlob = CreateBlob(ciphertext);
-        var entropyBlob = CreateBlob(entropy);
-        DataBlob outputBlob = default;
-        try
-        {
-            if (!CryptUnprotectData(ref inputBlob, nint.Zero, ref entropyBlob, nint.Zero, nint.Zero, CryptProtectUiForbidden, out outputBlob))
-                throw new CryptographicException(Marshal.GetLastWin32Error());
-
-            var result = new byte[outputBlob.cbData];
-            Marshal.Copy(outputBlob.pbData, result, 0, outputBlob.cbData);
-            return result;
-        }
-        finally
-        {
-            FreeManagedBlob(ref inputBlob, zeroMemory: false);
-            FreeManagedBlob(ref entropyBlob, zeroMemory: false);
-            FreeLocalBlob(ref outputBlob, zeroMemory: true);
-        }
-    }
-
-    private static DataBlob CreateBlob(byte[] data)
-    {
-        var ptr = Marshal.AllocHGlobal(data.Length);
-        Marshal.Copy(data, 0, ptr, data.Length);
-        return new DataBlob { cbData = data.Length, pbData = ptr };
-    }
-
-    private static void FreeManagedBlob(ref DataBlob blob, bool zeroMemory)
-    {
-        if (blob.pbData == nint.Zero)
-            return;
-
-        if (zeroMemory && blob.cbData > 0)
-            ZeroUnmanagedMemory(blob.pbData, blob.cbData);
-
-        Marshal.FreeHGlobal(blob.pbData);
-        blob = default;
-    }
-
-    private static void FreeLocalBlob(ref DataBlob blob, bool zeroMemory)
-    {
-        if (blob.pbData == nint.Zero)
-            return;
-
-        if (zeroMemory && blob.cbData > 0)
-            ZeroUnmanagedMemory(blob.pbData, blob.cbData);
-
-        LocalFree(blob.pbData);
-        blob = default;
-    }
-
-    private static void ZeroUnmanagedMemory(nint ptr, int length)
-    {
-        for (var i = 0; i < length; i++)
-            Marshal.WriteByte(ptr, i, 0);
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DataBlob
-    {
-        public int cbData;
-        public nint pbData;
-    }
-
-    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CryptProtectData(
-        ref DataBlob pDataIn,
-        string? szDataDescr,
-        ref DataBlob pOptionalEntropy,
-        nint pvReserved,
-        nint pPromptStruct,
-        int dwFlags,
-        out DataBlob pDataOut);
-
-    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CryptUnprotectData(
-        ref DataBlob pDataIn,
-        nint ppszDataDescr,
-        ref DataBlob pOptionalEntropy,
-        nint pvReserved,
-        nint pPromptStruct,
-        int dwFlags,
-        out DataBlob pDataOut);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern nint LocalFree(nint hMem);
 }
