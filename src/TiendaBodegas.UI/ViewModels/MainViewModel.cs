@@ -23,6 +23,7 @@ public partial class MainViewModel : ObservableObject
     private readonly StoreCreditsViewModel? _storeCreditsViewModel;
     private readonly AuditViewModel? _auditViewModel;
     private readonly ReportsViewModel _reportsViewModel;
+    private readonly AdministrationViewModel? _administrationViewModel;
     private readonly SettingsViewModel _settingsViewModel;
     private readonly IAuthService? _authService;
     private readonly ISettingsService? _settingsService;
@@ -93,6 +94,9 @@ public partial class MainViewModel : ObservableObject
     private bool _canAccessAudit = true;
 
     [ObservableProperty]
+    private bool _canAccessAdministration = true;
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(UserHeaderTooltip))]
     private bool _canAccessSettings = true;
 
@@ -131,7 +135,8 @@ public partial class MainViewModel : ObservableObject
         NavigationSection.StoreCredits => "Cartera de crédito propio, saldos pendientes y abonos",
         NavigationSection.Audit => "Auditoría separada por GUID de empleado y exportación JSON",
         NavigationSection.Reports => "Exportación de reportes y auditoría",
-        NavigationSection.Settings => "Preferencias, respaldos y empleados",
+        NavigationSection.Administration => "Gestión de empleados y clave maestra de recuperación",
+        NavigationSection.Settings => "Preferencias del negocio, pagos y respaldos",
         _ => string.Empty
     };
 
@@ -167,6 +172,9 @@ public partial class MainViewModel : ObservableObject
     /// <summary>Gets whether the Reports section is currently active.</summary>
     public bool IsReportsActive => ActiveSection == NavigationSection.Reports;
 
+    /// <summary>Gets whether the Administration section is currently active.</summary>
+    public bool IsAdministrationActive => ActiveSection == NavigationSection.Administration;
+
     /// <summary>Gets whether the Settings section is currently active.</summary>
     public bool IsSettingsActive => ActiveSection == NavigationSection.Settings;
 
@@ -188,7 +196,8 @@ public partial class MainViewModel : ObservableObject
         IDispatchService? dispatchService = null,
         AuditViewModel? auditViewModel = null,
         StoreCreditsViewModel? storeCreditsViewModel = null,
-        IStoreCreditService? storeCreditService = null)
+        IStoreCreditService? storeCreditService = null,
+        AdministrationViewModel? administrationViewModel = null)
     {
         _authService = authService;
         _settingsService = settingsService;
@@ -203,6 +212,7 @@ public partial class MainViewModel : ObservableObject
         _storeCreditsViewModel = storeCreditsViewModel;
         _auditViewModel = auditViewModel;
         _reportsViewModel = reportsViewModel;
+        _administrationViewModel = administrationViewModel;
         _settingsViewModel = settingsViewModel;
 
         _currentViewModel = _inventoryViewModel;
@@ -283,6 +293,7 @@ public partial class MainViewModel : ObservableObject
         CanAccessSuppliers = RolePermissions.IsAuthorized(_authService, RolePermissions.CanAccessSuppliers);
         CanAccessAudit = RolePermissions.IsAuthorized(_authService, RolePermissions.CanViewEmployeeAudits);
         CanAccessReports = RolePermissions.IsAuthorized(_authService, RolePermissions.CanViewReports);
+        CanAccessAdministration = RolePermissions.IsAuthorized(_authService, RolePermissions.CanManageSettings);
         CanAccessSettings = RolePermissions.IsAuthorized(_authService, RolePermissions.CanManageSettings);
 
         if (_settingsService != null)
@@ -312,6 +323,7 @@ public partial class MainViewModel : ObservableObject
 
     private void ResetAllViewModelsSessionState()
     {
+        _administrationViewModel?.ResetSessionState();
         _settingsViewModel.ResetSessionState();
         _dashboardViewModel.ResetSessionState();
         _inventoryViewModel.ResetSessionState();
@@ -368,6 +380,7 @@ public partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(IsStoreCreditsActive));
         OnPropertyChanged(nameof(IsAuditActive));
         OnPropertyChanged(nameof(IsReportsActive));
+        OnPropertyChanged(nameof(IsAdministrationActive));
         OnPropertyChanged(nameof(IsSettingsActive));
         OnPropertyChanged(nameof(CurrentSectionDescription));
     }
@@ -501,6 +514,21 @@ public partial class MainViewModel : ObservableObject
     }
 
     /// <summary>
+    /// Navigates to the administrator-only Administration section (Employees and Security) and refreshes its state.
+    /// </summary>
+    [RelayCommand]
+    public void ShowAdministration()
+    {
+        if (!CanAccessAdministration || _administrationViewModel == null)
+            return;
+
+        _administrationViewModel.LoadData();
+        ActiveSection = NavigationSection.Administration;
+        CurrentViewModel = _administrationViewModel;
+        CurrentSectionTitle = "Administración";
+    }
+
+    /// <summary>
     /// Navigates to the System Settings section and reloads persisted preferences.
     /// </summary>
     [RelayCommand]
@@ -541,6 +569,7 @@ public partial class MainViewModel : ObservableObject
                 CanAccessSuppliers = RolePermissions.IsAuthorized(_authService, RolePermissions.CanAccessSuppliers);
                 CanAccessAudit = RolePermissions.IsAuthorized(_authService, RolePermissions.CanViewEmployeeAudits);
                 CanAccessReports = RolePermissions.IsAuthorized(_authService, RolePermissions.CanViewReports);
+                CanAccessAdministration = RolePermissions.IsAuthorized(_authService, RolePermissions.CanManageSettings);
                 CanAccessSettings = RolePermissions.IsAuthorized(_authService, RolePermissions.CanManageSettings);
             }
         }
@@ -548,6 +577,7 @@ public partial class MainViewModel : ObservableObject
         if (_settingsService != null)
             SyncFromSettings(_settingsService.GetSettings());
 
+        _administrationViewModel?.LoadData();
         _settingsViewModel.LoadData();
         _inventoryViewModel.LoadData();
         _suppliersViewModel.LoadData();
@@ -560,6 +590,12 @@ public partial class MainViewModel : ObservableObject
         InventoryCount = _inventoryViewModel.TotalProductsCount;
         RefreshPendingDispatchesCount();
         RefreshOpenStoreCreditsCount();
+
+        if ((ActiveSection == NavigationSection.Administration && !CanAccessAdministration)
+            || (ActiveSection == NavigationSection.Settings && !CanAccessSettings))
+        {
+            ShowInventory();
+        }
     }
 
     private void RefreshOpenStoreCreditsCount()
@@ -595,10 +631,10 @@ public partial class MainViewModel : ObservableObject
         SubscribeStatus(_reportsViewModel, () => _reportsViewModel.StatusMessage, () => _reportsViewModel.IsErrorMessage, "Reportes");
         SubscribeStatus(_settingsViewModel, () => _settingsViewModel.StatusMessage, () => _settingsViewModel.IsErrorMessage, "Ajustes");
 
-        if (_settingsViewModel.Users != null)
+        if (_administrationViewModel != null)
         {
-            var users = _settingsViewModel.Users;
-            SubscribeStatus(users, () => users.StatusMessage, () => users.IsErrorMessage, "Empleados");
+            var users = _administrationViewModel.Users;
+            SubscribeStatus(users, () => users.StatusMessage, () => users.IsErrorMessage, "Administración");
         }
     }
 

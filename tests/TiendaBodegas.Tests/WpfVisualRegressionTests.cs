@@ -198,6 +198,7 @@ public sealed class WpfVisualRegressionTests : IDisposable
                         (() => mainVm.ShowStoreCreditsCommand.Execute(null), typeof(StoreCreditsView)),
                         (() => mainVm.ShowAuditCommand.Execute(null), typeof(AuditView)),
                         (() => mainVm.ShowReportsCommand.Execute(null), typeof(ReportsView)),
+                        (() => mainVm.ShowAdministrationCommand.Execute(null), typeof(AdministrationView)),
                         (() => mainVm.ShowSettingsCommand.Execute(null), typeof(SettingsView))
                     };
 
@@ -425,30 +426,46 @@ public sealed class WpfVisualRegressionTests : IDisposable
                         MeasureAndLayout(reportsView, width: 960, height: 700);
                     }
 
-                    // 2. SettingsView with populated employee management and generated recovery-key banner.
+                    // 2. AdministrationView (Employees + Security) and SettingsView (without moved admin controls).
                     var userMgmtVm = new UserManagementViewModel(userService, authService, dialogService: null);
+                    var adminVm = new AdministrationViewModel(userMgmtVm, authService);
                     var settingsVm = new SettingsViewModel(
                         settingsService,
                         provider.GetRequiredService<IExchangeRateService>(),
                         backupService,
-                        dialogService: null,
-                        userManagement: userMgmtVm);
+                        dialogService: null);
+                    adminVm.LoadData();
                     settingsVm.LoadData();
                     userMgmtVm.RotateRecoveryKeyCommand.Execute(null);
                     Assert.True(userMgmtVm.HasGeneratedRecoveryKey);
                     Assert.True(userMgmtVm.Users.Count >= 2);
 
+                    var adminView = new AdministrationView { DataContext = adminVm };
                     var settingsView = new SettingsView { DataContext = settingsVm };
                     foreach (var isDark in new[] { false, true })
                     {
                         ThemeService.ApplyPalette(appResources, isDark);
+
+                        adminVm.ShowEmployeesCommand.Execute(null);
+                        MeasureAndLayout(adminView, width: 1280, height: 800);
+                        MeasureAndLayout(adminView, width: 960, height: 700);
+
+                        adminVm.ShowSecurityCommand.Execute(null);
+                        MeasureAndLayout(adminView, width: 1280, height: 800);
+                        MeasureAndLayout(adminView, width: 960, height: 700);
+
                         MeasureAndLayout(settingsView, width: 1280, height: 800);
                         MeasureAndLayout(settingsView, width: 960, height: 700);
                     }
 
+                    // Verify moved admin sections no longer appear inside SettingsView.
+                    var settingsTexts = FindDescendants<TextBlock>(settingsView).Select(t => t.Text).ToList();
+                    Assert.DoesNotContain(settingsTexts, t => string.Equals(t, "Gestión de empleados", StringComparison.OrdinalIgnoreCase));
+                    Assert.DoesNotContain(settingsTexts, t => string.Equals(t, "Clave maestra de recuperación", StringComparison.OrdinalIgnoreCase));
+
                     userMgmtVm.DismissGeneratedRecoveryKeyCommand.Execute(null);
                     Assert.False(userMgmtVm.HasGeneratedRecoveryKey);
-                    MeasureAndLayout(settingsView, width: 1280, height: 800);
+                    MeasureAndLayout(adminView, width: 1280, height: 800);
 
                     // 3. LoginWindow in Initial Setup mode and Recovery Key Reveal mode on an empty DB.
                     var setupServices = new ServiceCollection();
@@ -958,6 +975,115 @@ public sealed class WpfVisualRegressionTests : IDisposable
         return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
     }
 
+    /// <summary>
+    /// Renders the full <see cref="MainWindow"/> shell across Administration (Employees & Security), Settings,
+    /// Inventory, and Sales in all four required Theme x Resolution matrices (Light/Dark at 1280x800 and 960x700),
+    /// verifying absence of duplicate admin sections in Settings and optionally exporting real PNG snapshots when
+    /// <c>STOCKFLOW_VISUAL_SNAPSHOT_DIR</c> is set (E8.4 Lote 2-D-A).
+    /// </summary>
+    [Fact]
+    public void AdministrationSeparation_MainWindowShell_RendersCleanlyInAllThemesAndResolutions()
+    {
+        using var provider = BuildPopulatedProvider();
+        var userService = provider.GetRequiredService<IUserService>();
+        userService.CreateUser("vendedor1", "Ana Vendedora", "ClaveSegura1!");
+        userService.CreateUser("cajero2", "Luis Cajero", "ClaveSegura2!");
+
+        WpfTestResources.RunOnAppSta(() =>
+        {
+            var previousReducedMotion = AnimationHelper.ReducedMotionOverride;
+            AnimationHelper.ReducedMotionOverride = true;
+            try
+            {
+                var mainVm = provider.GetRequiredService<MainViewModel>();
+                var adminVm = provider.GetRequiredService<AdministrationViewModel>();
+                mainVm.StartSession();
+
+                var window = new MainWindow(mainVm);
+                try
+                {
+                    var appResources = System.Windows.Application.Current!.Resources;
+                    var matrix = new (bool IsDark, string ThemeTag, int Width, int Height)[]
+                    {
+                        (false, "light", 1280, 800),
+                        (false, "light", 960, 700),
+                        (true, "dark", 1280, 800),
+                        (true, "dark", 960, 700)
+                    };
+
+                    foreach (var (isDark, themeTag, width, height) in matrix)
+                    {
+                        ThemeService.ApplyPalette(appResources, isDark);
+                        mainVm.IsDarkTheme = isDark;
+
+                        // 1. Administración - Empleados
+                        mainVm.ShowAdministrationCommand.Execute(null);
+                        adminVm.ShowEmployeesCommand.Execute(null);
+                        MeasureAndLayout(window, width, height);
+                        Assert.True(FindDescendants<AdministrationView>(window).Any());
+                        CaptureMainWindowSnapshotIfRequested(mainVm, width, height, $"da_{themeTag}_{width}x{height}_admin_employees.png", appResources);
+
+                        // 2. Administración - Seguridad
+                        adminVm.ShowSecurityCommand.Execute(null);
+                        MeasureAndLayout(window, width, height);
+                        CaptureMainWindowSnapshotIfRequested(mainVm, width, height, $"da_{themeTag}_{width}x{height}_admin_security.png", appResources);
+
+                        // 3. Configuración (Ajustes después del traslado)
+                        mainVm.ShowSettingsCommand.Execute(null);
+                        MeasureAndLayout(window, width, height);
+                        var settingsView = FindDescendants<SettingsView>(window).Single();
+                        var settingsLabels = FindDescendants<TextBlock>(settingsView).Select(t => t.Text).ToList();
+                        Assert.DoesNotContain(settingsLabels, t => string.Equals(t, "Gestión de empleados", StringComparison.OrdinalIgnoreCase));
+                        Assert.DoesNotContain(settingsLabels, t => string.Equals(t, "Clave maestra de recuperación", StringComparison.OrdinalIgnoreCase));
+                        CaptureMainWindowSnapshotIfRequested(mainVm, width, height, $"da_{themeTag}_{width}x{height}_settings.png", appResources);
+
+                        // 4. Pantallas de referencia no modificadas: Inventario y Ventas
+                        mainVm.ShowInventoryCommand.Execute(null);
+                        MeasureAndLayout(window, width, height);
+                        Assert.True(FindDescendants<InventoryView>(window).Any());
+                        CaptureMainWindowSnapshotIfRequested(mainVm, width, height, $"da_{themeTag}_{width}x{height}_inventory.png", appResources);
+
+                        mainVm.ShowSalesCommand.Execute(null);
+                        MeasureAndLayout(window, width, height);
+                        Assert.True(FindDescendants<MovementsView>(window).Any());
+                        CaptureMainWindowSnapshotIfRequested(mainVm, width, height, $"da_{themeTag}_{width}x{height}_sales.png", appResources);
+                    }
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }
+            finally
+            {
+                ThemeService.ApplyPalette(System.Windows.Application.Current!.Resources, isDark: false);
+                AnimationHelper.ReducedMotionOverride = previousReducedMotion;
+            }
+        });
+    }
+
+    private static void CaptureMainWindowSnapshotIfRequested(
+        MainViewModel mainVm,
+        int width,
+        int height,
+        string fileName,
+        ResourceDictionary appResources)
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("STOCKFLOW_VISUAL_SNAPSHOT_DIR")))
+            return;
+
+        var snapshotWindow = new MainWindow(mainVm);
+        try
+        {
+            MeasureAndLayout(snapshotWindow, width, height);
+            SaveVisualSnapshotIfRequested(snapshotWindow, width, height, fileName, appResources, isWindow: true);
+        }
+        finally
+        {
+            snapshotWindow.Close();
+        }
+    }
+
     private static void MeasureAndLayout(FrameworkElement element, double width, double height)
     {
         var target = element is Window window && window.Content is FrameworkElement content
@@ -1021,6 +1147,7 @@ public sealed class WpfVisualRegressionTests : IDisposable
                 Width = width,
                 Background = bg,
                 DataContext = win.DataContext,
+                Resources = win.Resources,
                 Child = winChild
             };
             if (win.SizeToContent == SizeToContent.Height)
@@ -1066,7 +1193,11 @@ public sealed class WpfVisualRegressionTests : IDisposable
             if (target is Border host)
                 host.Child = null;
             if (sourceWindow != null)
+            {
                 sourceWindow.Content = originalContent;
+                sourceWindow.ApplyTemplate();
+                sourceWindow.UpdateLayout();
+            }
         }
     }
 

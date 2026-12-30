@@ -44,6 +44,9 @@
         <DataTemplate DataType="{x:Type vm:ReportsViewModel}">
             <views:ReportsView />
         </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:AdministrationViewModel}">
+            <views:AdministrationView />
+        </DataTemplate>
         <DataTemplate DataType="{x:Type vm:SettingsViewModel}">
             <views:SettingsView />
         </DataTemplate>
@@ -527,6 +530,29 @@
                                   Width="15" Height="15" Stretch="Uniform"
                                   Margin="0,0,11,0" />
                             <TextBlock Text="Reportes" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button Command="{Binding ShowAdministrationCommand}"
+                            Visibility="{Binding CanAccessAdministration, Converter={StaticResource BoolToVisibility}}"
+                            AutomationProperties.Name="Administración">
+                        <Button.Style>
+                            <Style TargetType="Button" BasedOn="{StaticResource SidebarNavButtonStyle}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsAdministrationActive}" Value="True">
+                                        <Setter Property="Tag" Value="Active" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="M 6,6 A 2.6,2.6 0 1 1 6,0.8 A 2.6,2.6 0 1 1 6,6 Z M 1.2,13.5 C 1.2,10.6 3.3,8.8 6,8.8 C 8.7,8.8 10.8,10.6 10.8,13.5 M 11.2,2.2 A 2.1,2.1 0 0 1 11.2,6.2 M 14.8,13.5 C 14.8,11.2 13.4,9.6 11.4,9.1"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.45"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  Width="15" Height="15" Stretch="Uniform"
+                                  Margin="0,0,11,0" />
+                            <TextBlock Text="Administración" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
 

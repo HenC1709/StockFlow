@@ -150,12 +150,23 @@ public class AuthSessionAndUsersTests : IDisposable
         Assert.Equal("Propietario titular", main.CurrentUserRole);
         Assert.True(main.HasDistinctUserRole);
         Assert.Contains("Abrir ajustes", main.UserHeaderTooltip);
+        Assert.True(main.CanAccessAdministration);
         Assert.True(main.CanAccessSettings);
 
+        main.ShowAdministrationCommand.Execute(null);
+        var adminVm = Assert.IsType<AdministrationViewModel>(main.CurrentViewModel);
+        Assert.Equal(NavigationSection.Administration, main.ActiveSection);
+        Assert.True(adminVm.IsEmployeesActive);
+        Assert.False(adminVm.IsSecurityActive);
+        Assert.Equal(2, adminVm.Users.Users.Count);
+
+        adminVm.ShowSecurityCommand.Execute(null);
+        Assert.True(adminVm.IsSecurityActive);
+        Assert.True(adminVm.Users.HasAdminRecoveryKey);
+
         main.ShowSettingsCommand.Execute(null);
-        var settingsVm = Assert.IsType<SettingsViewModel>(main.CurrentViewModel);
-        Assert.NotNull(settingsVm.Users);
-        Assert.Equal(2, settingsVm.Users!.Users.Count);
+        Assert.IsType<SettingsViewModel>(main.CurrentViewModel);
+        Assert.Equal(NavigationSection.Settings, main.ActiveSection);
 
         auth.Logout();
         auth.Login("ventas", "venta123");
@@ -167,13 +178,33 @@ public class AuthSessionAndUsersTests : IDisposable
         Assert.Equal("María Ventas (Empleado)", main.UserHeaderTooltip);
         Assert.False(main.CanAccessSuppliers);
         Assert.False(main.CanAccessReports);
+        Assert.False(main.CanAccessAdministration);
         Assert.False(main.CanAccessSettings);
         Assert.IsType<InventoryViewModel>(main.CurrentViewModel);
 
         main.ShowSuppliersCommand.Execute(null);
         main.ShowReportsCommand.Execute(null);
+        main.ShowAdministrationCommand.Execute(null);
         main.ShowSettingsCommand.Execute(null);
         Assert.IsType<InventoryViewModel>(main.CurrentViewModel);
+
+        // Direct command invocation on AdministrationViewModel / UserManagementViewModel remains fail-closed for Seller.
+        adminVm.LoadData();
+        Assert.Empty(adminVm.Users.Users);
+        Assert.False(adminVm.Users.HasAdminRecoveryKey);
+        adminVm.ShowSecurityCommand.Execute(null);
+        Assert.True(adminVm.IsEmployeesActive);
+
+        adminVm.Users.NewUsername = "noautorizado";
+        adminVm.Users.NewDisplayName = "No Autorizado";
+        adminVm.Users.NewPassword = "ClaveValida1";
+        adminVm.Users.CreateUserCommand.Execute(null);
+        Assert.True(adminVm.Users.IsErrorMessage);
+        Assert.Empty(adminVm.Users.Users);
+
+        adminVm.Users.RotateRecoveryKeyCommand.Execute(null);
+        Assert.True(adminVm.Users.IsErrorMessage);
+        Assert.False(adminVm.Users.HasGeneratedRecoveryKey);
 
         main.ShowSalesCommand.Execute(null);
         Assert.IsType<MovementsViewModel>(main.CurrentViewModel);
@@ -203,7 +234,7 @@ public class AuthSessionAndUsersTests : IDisposable
         inventory.RegisterEntry(product.Id, 10, "Ingreso admin");
 
         var mainVm = provider.GetRequiredService<MainViewModel>();
-        var settingsVm = provider.GetRequiredService<SettingsViewModel>();
+        var adminVm = provider.GetRequiredService<AdministrationViewModel>();
         var suppliersVm = provider.GetRequiredService<SuppliersViewModel>();
         var auditVm = provider.GetRequiredService<AuditViewModel>();
         var reportsVm = provider.GetRequiredService<ReportsViewModel>();
@@ -215,9 +246,11 @@ public class AuthSessionAndUsersTests : IDisposable
         mainVm.ShowAuditCommand.Execute(null);
         mainVm.ShowReportsCommand.Execute(null);
         mainVm.ShowSalesCommand.Execute(null);
+        mainVm.ShowAdministrationCommand.Execute(null);
+        adminVm.ShowSecurityCommand.Execute(null);
         mainVm.ShowSettingsCommand.Execute(null);
 
-        var usersVm = Assert.IsType<UserManagementViewModel>(settingsVm.Users);
+        var usersVm = adminVm.Users;
         usersVm.NewUsername = "temporal";
         usersVm.NewDisplayName = "Temporal";
         usersVm.NewPassword = "PasswordSecreta1";
@@ -234,6 +267,7 @@ public class AuthSessionAndUsersTests : IDisposable
 
         mainVm.LogoutCommand.Execute(null);
 
+        Assert.True(adminVm.IsEmployeesActive);
         Assert.Equal(string.Empty, usersVm.NewUsername);
         Assert.Equal(string.Empty, usersVm.NewDisplayName);
         Assert.Equal(string.Empty, usersVm.NewPassword);

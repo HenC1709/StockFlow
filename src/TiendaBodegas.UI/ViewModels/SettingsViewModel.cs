@@ -242,16 +242,6 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
     }
 
     /// <summary>
-    /// Gets the administrator-only user management ViewModel, or null when unavailable.
-    /// </summary>
-    public UserManagementViewModel? Users { get; }
-
-    /// <summary>
-    /// Gets a value indicating whether the user management card is available.
-    /// </summary>
-    public bool HasUserManagement => Users != null;
-
-    /// <summary>
     /// Gets the page title displayed in the settings header.
     /// </summary>
     public string Title => "Ajustes";
@@ -259,7 +249,7 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
     /// <summary>
     /// Gets the subtitle describing the settings section.
     /// </summary>
-    public string Subtitle => "Configuración del negocio, pagos, respaldos y equipo";
+    public string Subtitle => "Configuración del negocio, pagos y respaldos";
 
     /// <summary>
     /// Gets a value indicating whether an exchange-rate preview notice is currently visible.
@@ -305,11 +295,9 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
         IDatabaseBackupService? backupService = null,
         IDialogService? dialogService = null,
         IAppLogger? logger = null,
-        UserManagementViewModel? userManagement = null,
         ICustomerCreditService? customerCreditService = null,
         IAuthService? authService = null)
     {
-        Users = userManagement;
         _settingsService = settingsService;
         _exchangeRateService = exchangeRateService;
         _backupService = backupService;
@@ -329,7 +317,6 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
     public void ResetSessionState()
     {
         CancelPendingOperations();
-        Users?.ResetSessionState();
         IsOwner = false;
         CreditFinancingStatusMessage = string.Empty;
         IsCreditFinancingError = false;
@@ -434,7 +421,6 @@ public partial class SettingsViewModel : ValidatableViewModel, IDisposable
             SetPropertyError(nameof(AddiCommissionPercentText), null);
             ExchangeRatePreviewText = string.Empty;
             ClearStatus();
-            Users?.LoadData();
         }
         finally
         {

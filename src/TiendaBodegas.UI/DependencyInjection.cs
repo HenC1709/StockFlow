@@ -115,6 +115,7 @@ public static class DependencyInjection
         services.AddSingleton<AuditViewModel>();
         services.AddSingleton<ReportsViewModel>();
         services.AddSingleton<UserManagementViewModel>();
+        services.AddSingleton<AdministrationViewModel>();
         services.AddSingleton<SettingsViewModel>();
         services.AddTransient<LoginViewModel>();
         services.AddSingleton<MainViewModel>();

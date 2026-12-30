@@ -1,0 +1,492 @@
+<UserControl x:Class="TiendaBodegas.UI.Views.AdministrationView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:b="clr-namespace:TiendaBodegas.UI.Behaviors"
+             mc:Ignorable="d"
+             d:DesignHeight="640" d:DesignWidth="880">
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
+
+        <!-- Pestaña segmentada de selección única para apartados de Administración -->
+        <Style x:Key="AdminSubsectionTabButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource Pearl50Brush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource Pearl300Brush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+            <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Padding" Value="16,8" />
+            <Setter Property="Margin" Value="0,0,8,0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid SnapsToDevicePixels="True" UseLayoutRounding="True">
+                            <Border x:Name="TabBorder"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="9"
+                                    Padding="{TemplateBinding Padding}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <Border x:Name="FocusRing"
+                                    CornerRadius="9"
+                                    BorderThickness="2"
+                                    BorderBrush="{DynamicResource Cool600Brush}"
+                                    Visibility="Collapsed"
+                                    IsHitTestVisible="False" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="TabBorder" Property="BorderBrush" Value="{DynamicResource Warm500Brush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                            </Trigger>
+                            <Trigger Property="Tag" Value="Selected">
+                                <Setter TargetName="TabBorder" Property="Background" Value="{DynamicResource Warm100Brush}" />
+                                <Setter TargetName="TabBorder" Property="BorderBrush" Value="{DynamicResource Warm500Brush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource Warm700Brush}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="FocusRing" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel MaxWidth="820" HorizontalAlignment="Stretch" Margin="0,0,0,24">
+            <!-- Cabecera -->
+            <TextBlock Text="{Binding Title}" Style="{StaticResource PageTitleTextStyle}" />
+            <TextBlock Text="{Binding Subtitle}"
+                       Style="{StaticResource PageSubtitleTextStyle}"
+                       TextWrapping="Wrap"
+                       Margin="0,3,0,16" />
+
+            <!-- Selector de apartados: Empleados y Seguridad -->
+            <WrapPanel Margin="0,0,0,16">
+                <Button Command="{Binding ShowEmployeesCommand}"
+                        AutomationProperties.Name="Apartado Empleados">
+                    <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource AdminSubsectionTabButtonStyle}">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsEmployeesActive}" Value="True">
+                                    <Setter Property="Tag" Value="Selected" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Data="M 6,6 A 2.6,2.6 0 1 1 6,0.8 A 2.6,2.6 0 1 1 6,6 Z M 1.2,13.5 C 1.2,10.6 3.3,8.8 6,8.8 C 8.7,8.8 10.8,10.6 10.8,13.5 M 11.2,2.2 A 2.1,2.1 0 0 1 11.2,6.2 M 14.8,13.5 C 14.8,11.2 13.4,9.6 11.4,9.1"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.4"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"
+                              Width="14"
+                              Height="14"
+                              Stretch="Uniform"
+                              Margin="0,0,8,0" />
+                        <TextBlock Text="Empleados" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button Command="{Binding ShowSecurityCommand}"
+                        AutomationProperties.Name="Apartado Seguridad">
+                    <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource AdminSubsectionTabButtonStyle}">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsSecurityActive}" Value="True">
+                                    <Setter Property="Tag" Value="Selected" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Data="M 8,1.5 L 13.5,3.8 V 8.2 C 13.5,11.4 11.1,13.6 8,14.8 C 4.9,13.6 2.5,11.4 2.5,8.2 V 3.8 Z M 8,6.2 A 1.3,1.3 0 1 0 8,8.8 A 1.3,1.3 0 1 0 8,6.2 M 8,8.8 V 11.1"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.4"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round"
+                              Width="14"
+                              Height="14"
+                              Stretch="Uniform"
+                              Margin="0,0,8,0" />
+                        <TextBlock Text="Seguridad" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </WrapPanel>
+
+            <!-- Banner de estado compartido de Administración -->
+            <Border DataContext="{Binding Users}" Style="{StaticResource StatusBannerBorderStyle}">
+                <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource StatusBannerTextStyle}" />
+            </Border>
+
+            <!-- ==================== APARTADO: EMPLEADOS ==================== -->
+            <StackPanel Visibility="{Binding IsEmployeesActive, Converter={StaticResource BoolToVisibility}}">
+                <!-- Tarjeta 1: Cuentas registradas y control de acceso -->
+                <Border Style="{StaticResource CardBorderStyle}" Padding="24">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="Gestión de empleados"
+                                       Style="{StaticResource SectionHeadingTextStyle}"
+                                       VerticalAlignment="Center" />
+                            <Border Grid.Column="1"
+                                    Background="{DynamicResource Pearl100Brush}"
+                                    BorderBrush="{DynamicResource Pearl300Brush}"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Padding="8,3"
+                                    VerticalAlignment="Center">
+                                <TextBlock Text="{Binding AccountsSummaryText}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                            </Border>
+                        </Grid>
+
+                        <TextBlock Text="La cuenta del administrador tiene control total. Cada empleado recibe un identificador único para registrar su actividad en auditoría."
+                                   FontSize="13"
+                                   Foreground="{DynamicResource Stone600Brush}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,2,0,14" />
+
+                        <!-- Estado vacío explícito -->
+                        <Border Background="{DynamicResource Pearl50Brush}"
+                                BorderBrush="{DynamicResource Pearl200Brush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="16,14"
+                                Margin="0,0,0,12"
+                                Visibility="{Binding HasNoUsers, Converter={StaticResource BoolToVisibility}}">
+                            <TextBlock Text="No hay cuentas registradas disponibles para mostrar en esta sesión."
+                                       FontSize="12.5"
+                                       Foreground="{DynamicResource Stone600Brush}"
+                                       TextWrapping="Wrap" />
+                        </Border>
+
+                        <ItemsControl DataContext="{Binding Users}" ItemsSource="{Binding Users}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border BorderBrush="{DynamicResource Pearl200Brush}" BorderThickness="0,0,0,1" Padding="0,10">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
+                                                <TextBlock FontSize="13"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource TextPrimaryBrush}"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTip="{Binding DisplayName, Mode=OneWay}">
+                                                    <Run Text="{Binding DisplayName, Mode=OneWay}" />
+                                                    <Run Text="{Binding Username, Mode=OneWay, StringFormat=' ({0})'}"
+                                                         Foreground="{DynamicResource Stone600Brush}"
+                                                         FontWeight="Normal" />
+                                                </TextBlock>
+                                                <WrapPanel Margin="0,3,0,0">
+                                                    <TextBlock FontSize="11.5"
+                                                               Foreground="{DynamicResource Stone600Brush}"
+                                                               VerticalAlignment="Center">
+                                                        <Run Text="{Binding RoleLabel, Mode=OneWay}" />
+                                                        <Run Text=" · " />
+                                                        <Run Text="{Binding StatusLabel, Mode=OneWay}" />
+                                                    </TextBlock>
+                                                    <Border Background="{DynamicResource Pearl100Brush}"
+                                                            BorderBrush="{DynamicResource Pearl300Brush}"
+                                                            BorderThickness="1"
+                                                            CornerRadius="5"
+                                                            Padding="5,1"
+                                                            Margin="8,0,0,0"
+                                                            ToolTip="{Binding FullGuidText, Mode=OneWay, StringFormat='GUID completo: {0}'}">
+                                                        <TextBlock Text="{Binding ShortGuid, Mode=OneWay, StringFormat='ID: {0}'}"
+                                                                   FontFamily="{StaticResource MonoFontFamily}"
+                                                                   FontSize="10.5"
+                                                                   FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                    </Border>
+                                                </WrapPanel>
+                                            </StackPanel>
+
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Button Content="Copiar ID"
+                                                        Command="{Binding DataContext.CopyUserGuidCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                        CommandParameter="{Binding}"
+                                                        ToolTip="{Binding FullGuidText, Mode=OneWay}"
+                                                        AutomationProperties.Name="Copiar identificador de auditoría del usuario"
+                                                        Style="{StaticResource NeutralButtonStyle}"
+                                                        Padding="11,7"
+                                                        FontSize="12"
+                                                        Margin="0,0,6,0" />
+                                                <Button Content="Restablecer clave"
+                                                        Command="{Binding DataContext.ResetPasswordCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                        CommandParameter="{Binding}"
+                                                        AutomationProperties.Name="Restablecer contraseña del usuario"
+                                                        Style="{StaticResource NeutralButtonStyle}"
+                                                        Padding="11,7"
+                                                        FontSize="12"
+                                                        Margin="0,0,6,0" />
+                                                <Button Content="{Binding ToggleLabel}"
+                                                        Command="{Binding DataContext.ToggleActiveCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                        CommandParameter="{Binding}"
+                                                        IsEnabled="{Binding CanToggle}"
+                                                        AutomationProperties.Name="Activar o desactivar cuenta del usuario"
+                                                        Style="{StaticResource SecondaryCoolButtonStyle}"
+                                                        Padding="11,7"
+                                                        FontSize="12" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <StackPanel DataContext="{Binding Users}" Margin="0,14,0,0">
+                            <TextBlock Text="Nueva contraseña (para «Restablecer clave»)"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       Margin="0,0,0,6" />
+                            <PasswordBox b:PasswordBoxHelper.BoundPassword="{Binding ResetPasswordText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="Ingresa la nueva contraseña"
+                                         AutomationProperties.Name="Nueva contraseña para restablecer clave"
+                                         Style="{StaticResource ModernPasswordBoxStyle}" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Tarjeta 2: Registro de nuevo empleado -->
+                <Border DataContext="{Binding Users}"
+                        Style="{StaticResource CardBorderStyle}"
+                        Padding="24"
+                        Margin="0,16,0,0">
+                    <StackPanel>
+                        <TextBlock Text="Registrar empleado" Style="{StaticResource SectionHeadingTextStyle}" />
+                        <TextBlock Text="Crea una cuenta operativa independiente con acceso a ventas, inventario y auditoría individual."
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource Stone600Brush}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,3,0,14" />
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="12" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Usuario de acceso"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           Margin="0,0,0,5" />
+                                <TextBox Text="{Binding NewUsername, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="Usuario de acceso"
+                                         AutomationProperties.Name="Usuario de acceso del nuevo empleado"
+                                         Style="{StaticResource ModernTextBoxStyle}" />
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Nombre a mostrar"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           Margin="0,0,0,5" />
+                                <TextBox Text="{Binding NewDisplayName, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="Nombre a mostrar"
+                                         AutomationProperties.Name="Nombre a mostrar del nuevo empleado"
+                                         Style="{StaticResource ModernTextBoxStyle}" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="12" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Contraseña inicial (mín. 8 caracteres, letras y números)"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource Stone600Brush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,0,5" />
+                                <PasswordBox b:PasswordBoxHelper.BoundPassword="{Binding NewPassword, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                             Tag="Mínimo 8 caracteres"
+                                             AutomationProperties.Name="Contraseña inicial del nuevo empleado"
+                                             Style="{StaticResource ModernPasswordBoxStyle}" />
+                            </StackPanel>
+
+                            <Border Grid.Column="2"
+                                    VerticalAlignment="Bottom"
+                                    Background="{DynamicResource Pearl50Brush}"
+                                    BorderBrush="{DynamicResource Pearl200Brush}"
+                                    BorderThickness="1"
+                                    CornerRadius="10"
+                                    Padding="12,9">
+                                <TextBlock Text="{Binding AssignedRoleLabel}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap" />
+                            </Border>
+                        </Grid>
+
+                        <Button Content="Agregar empleado"
+                                Command="{Binding CreateUserCommand}"
+                                AutomationProperties.Name="Agregar nuevo empleado"
+                                Style="{StaticResource PrimaryButtonStyle}"
+                                HorizontalAlignment="Left"
+                                Margin="0,16,0,0" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- ==================== APARTADO: SEGURIDAD ==================== -->
+            <StackPanel DataContext="{Binding Users}"
+                        Visibility="{Binding DataContext.IsSecurityActive, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVisibility}}">
+                <Border Style="{StaticResource CardBorderStyle}" Padding="24">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
+                                <WrapPanel VerticalAlignment="Center">
+                                    <TextBlock Text="Clave maestra de recuperación"
+                                               Style="{StaticResource SectionHeadingTextStyle}"
+                                               VerticalAlignment="Center" />
+                                    <Border CornerRadius="6" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Background" Value="{DynamicResource WarningBgBrush}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding HasAdminRecoveryKey}" Value="True">
+                                                        <Setter Property="Background" Value="{DynamicResource SuccessBgBrush}" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <TextBlock Text="{Binding RecoveryKeyStatusLabel}" FontSize="11" FontWeight="SemiBold">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{DynamicResource WarningTextBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding HasAdminRecoveryKey}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource SuccessTextBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </Border>
+                                </WrapPanel>
+
+                                <TextBlock Text="StockFlow no almacena esta clave en texto legible. Si la perdiste o actualizaste desde una versión anterior, genera una nueva y guárdala fuera de este equipo."
+                                           FontSize="12.5"
+                                           Foreground="{DynamicResource Stone600Brush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,6,0,0" />
+                            </StackPanel>
+
+                            <Button Grid.Column="1"
+                                    Content="{Binding RotateRecoveryKeyButtonText}"
+                                    Command="{Binding RotateRecoveryKeyCommand}"
+                                    AutomationProperties.Name="Generar o rotar clave maestra de recuperación"
+                                    Style="{StaticResource SecondaryCoolButtonStyle}"
+                                    VerticalAlignment="Center" />
+                        </Grid>
+
+                        <Border Background="{DynamicResource Pearl50Brush}"
+                                BorderBrush="{DynamicResource Pearl200Brush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="14,12"
+                                Margin="0,16,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Uso de recuperación administrativa"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Text="La clave maestra permite restablecer el acceso del administrador desde la pantalla de inicio de sesión. Cada rotación invalida inmediatamente cualquier clave anterior y solo se muestra una vez."
+                                           FontSize="12"
+                                           Foreground="{DynamicResource Stone600Brush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,4,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Revelación temporal de clave maestra recién generada (uso único en pantalla) -->
+                        <Border Background="{DynamicResource Pearl50Brush}"
+                                BorderBrush="{DynamicResource WarningBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="14,12"
+                                Margin="0,16,0,0">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding HasGeneratedRecoveryKey}" Value="True">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
+                            <StackPanel>
+                                <TextBlock Text="Nueva clave maestra (se muestra una sola vez):"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource WarningTextBrush}"
+                                           Margin="0,0,0,6" />
+                                <TextBox Text="{Binding GeneratedRecoveryKey, Mode=OneWay}"
+                                         IsReadOnly="True"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="13"
+                                         FontWeight="Bold"
+                                         AutomationProperties.Name="Nueva clave maestra de recuperación"
+                                         Style="{StaticResource ModernTextBoxStyle}" />
+                                <WrapPanel Margin="0,10,0,0">
+                                    <Button Content="Copiar clave"
+                                            Command="{Binding CopyGeneratedRecoveryKeyCommand}"
+                                            AutomationProperties.Name="Copiar clave maestra al portapapeles"
+                                            Style="{StaticResource SecondaryCoolButtonStyle}"
+                                            Margin="0,0,8,4" />
+                                    <Button Content="Guardar copia..."
+                                            Command="{Binding SaveGeneratedRecoveryKeyCommand}"
+                                            AutomationProperties.Name="Guardar copia de la clave maestra en archivo"
+                                            Style="{StaticResource NeutralButtonStyle}"
+                                            Margin="0,0,8,4" />
+                                    <Button Content="Ocultar clave"
+                                            Command="{Binding DismissGeneratedRecoveryKeyCommand}"
+                                            AutomationProperties.Name="Ocultar clave maestra"
+                                            Style="{StaticResource NeutralButtonStyle}"
+                                            Margin="0,0,0,4" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

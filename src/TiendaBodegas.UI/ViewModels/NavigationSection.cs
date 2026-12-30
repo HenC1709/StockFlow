@@ -1,7 +1,7 @@
 namespace TiendaBodegas.UI.ViewModels;
 
 /// <summary>
-/// Identifies the six primary navigation sections available in the application sidebar.
+/// Identifies the primary navigation sections available in the application sidebar.
 /// </summary>
 public enum NavigationSection
 {
@@ -13,5 +13,6 @@ public enum NavigationSection
     StoreCredits,
     Audit,
     Reports,
+    Administration,
     Settings
 }

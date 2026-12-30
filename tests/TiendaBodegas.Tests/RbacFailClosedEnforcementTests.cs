@@ -295,12 +295,13 @@ public sealed class RbacFailClosedEnforcementTests : IDisposable
             PaymentMethodType.Cash));
         Assert.Equal(seller.UserGuid, allowedPayment.ReceivedByGuid);
 
-        // 5. MainViewModel blocks navigation to Suppliers, Audit, Reports, and Settings while allowing Dashboard/Inventory/Sales/Dispatches/StoreCredits.
+        // 5. MainViewModel blocks navigation to Suppliers, Audit, Reports, Administration, and Settings while allowing Dashboard/Inventory/Sales/Dispatches/StoreCredits.
         var mainVm = provider.GetRequiredService<MainViewModel>();
         mainVm.StartSession();
         Assert.False(mainVm.CanAccessSuppliers);
         Assert.False(mainVm.CanAccessAudit);
         Assert.False(mainVm.CanAccessReports);
+        Assert.False(mainVm.CanAccessAdministration);
         Assert.False(mainVm.CanAccessSettings);
 
         mainVm.ShowSuppliersCommand.Execute(null);
@@ -311,6 +312,9 @@ public sealed class RbacFailClosedEnforcementTests : IDisposable
 
         mainVm.ShowReportsCommand.Execute(null);
         Assert.IsNotType<ReportsViewModel>(mainVm.CurrentViewModel);
+
+        mainVm.ShowAdministrationCommand.Execute(null);
+        Assert.IsNotType<AdministrationViewModel>(mainVm.CurrentViewModel);
 
         mainVm.ShowSettingsCommand.Execute(null);
         Assert.IsNotType<SettingsViewModel>(mainVm.CurrentViewModel);
