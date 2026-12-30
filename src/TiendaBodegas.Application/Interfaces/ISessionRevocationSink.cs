@@ -10,7 +10,8 @@ public enum SessionRevocationReason
     PasswordReset = 2,
     AdminRecoveryPasswordReset = 3,
     CredentialsChanged = 4,
-    DatabaseRestored = 5
+    DatabaseRestored = 5,
+    UserReactivated = 6
 }
 
 /// <summary>

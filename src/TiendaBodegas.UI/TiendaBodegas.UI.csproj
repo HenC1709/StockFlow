@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\TiendaBodegas.Application\TiendaBodegas.Application.csproj" />
     <ProjectReference Include="..\TiendaBodegas.Infrastructure\TiendaBodegas.Infrastructure.csproj" />
+    <ProjectReference Include="..\TiendaBodegas.LanHost\TiendaBodegas.LanHost.csproj" />
   </ItemGroup>
 
   <ItemGroup>

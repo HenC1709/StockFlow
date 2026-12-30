@@ -23,6 +23,7 @@ public class SqliteBackupService : IDatabaseBackupService
     private readonly SqliteDataContext _context;
     private readonly IAppLogger? _logger;
     private readonly IAuthService? _authService;
+    private readonly IDatabaseRestoreCoordinator? _restoreCoordinator;
     private readonly Action<SqliteConnection>? _liveRestoreHook;
 
     /// <inheritdoc />
@@ -40,8 +41,9 @@ public class SqliteBackupService : IDatabaseBackupService
     public SqliteBackupService(
         SqliteDataContext context,
         IAppLogger? logger = null,
-        IAuthService? authService = null)
-        : this(context, logger, authService, liveRestoreHook: null)
+        IAuthService? authService = null,
+        IDatabaseRestoreCoordinator? restoreCoordinator = null)
+        : this(context, logger, authService, restoreCoordinator, liveRestoreHook: null)
     {
     }
 
@@ -49,11 +51,23 @@ public class SqliteBackupService : IDatabaseBackupService
         SqliteDataContext context,
         IAppLogger? logger,
         IAuthService? authService,
+        Action<SqliteConnection>? liveRestoreHook,
+        IDatabaseRestoreCoordinator? restoreCoordinator = null)
+        : this(context, logger, authService, restoreCoordinator, liveRestoreHook)
+    {
+    }
+
+    private SqliteBackupService(
+        SqliteDataContext context,
+        IAppLogger? logger,
+        IAuthService? authService,
+        IDatabaseRestoreCoordinator? restoreCoordinator,
         Action<SqliteConnection>? liveRestoreHook)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _logger = logger;
         _authService = authService;
+        _restoreCoordinator = restoreCoordinator;
         _liveRestoreHook = liveRestoreHook;
     }
 
@@ -140,37 +154,42 @@ public class SqliteBackupService : IDatabaseBackupService
             // Validate migration and full relational integrity in an isolated staging database before touching live data.
             var stagedDatabasePath = PrepareAndMigrateStagingDatabase(stagedSourcePath, stagingDirectory);
 
-            if (File.Exists(_context.DatabasePath))
+            // Suspend any active LAN/Kestrel host admission, drain in-flight operations, and revoke remote sessions
+            // BEFORE creating the pre-restore snapshot or overwriting the live SQLite database (L2-C-F02, L2-D04).
+            using (var _ = _restoreCoordinator?.AcquireRestoreMaintenance())
             {
-                var backupsDir = Path.Combine(_context.DataDirectory, "backups");
-                Directory.CreateDirectory(backupsDir);
-                preRestorePath = Path.Combine(backupsDir, $"pre-restore-{DateTime.Now:yyyyMMdd-HHmmss-fff}.db");
-                CreateBackup(preRestorePath);
-                PruneOldPreRestoreBackups(backupsDir);
-            }
-
-            try
-            {
-                using (var stagedConnection = new SqliteConnection(BuildConnectionString(stagedDatabasePath, SqliteOpenMode.ReadOnly)))
-                using (var liveConnection = _context.CreateOpenConnection())
+                if (File.Exists(_context.DatabasePath))
                 {
-                    stagedConnection.Open();
-                    stagedConnection.BackupDatabase(liveConnection);
-                    SqliteDataContext.TryCheckpointWal(liveConnection);
-                    _liveRestoreHook?.Invoke(liveConnection);
+                    var backupsDir = Path.Combine(_context.DataDirectory, "backups");
+                    Directory.CreateDirectory(backupsDir);
+                    preRestorePath = Path.Combine(backupsDir, $"pre-restore-{DateTime.Now:yyyyMMdd-HHmmss-fff}.db");
+                    CreateBackup(preRestorePath);
+                    PruneOldPreRestoreBackups(backupsDir);
                 }
 
-                SqliteConnection.ClearAllPools();
-            }
-            catch (Exception liveEx)
-            {
-                _logger?.Error($"Error al aplicar la base restaurada desde {fullSource}; iniciando rollback automático.", liveEx);
-                TryRollbackFromPreRestore(preRestorePath);
+                try
+                {
+                    using (var stagedConnection = new SqliteConnection(BuildConnectionString(stagedDatabasePath, SqliteOpenMode.ReadOnly)))
+                    using (var liveConnection = _context.CreateOpenConnection())
+                    {
+                        stagedConnection.Open();
+                        stagedConnection.BackupDatabase(liveConnection);
+                        SqliteDataContext.TryCheckpointWal(liveConnection);
+                        _liveRestoreHook?.Invoke(liveConnection);
+                    }
 
-                if (liveEx is SqliteException)
-                    throw new InvalidOperationException("No se pudo aplicar la copia de seguridad sobre la base activa. Se restauró automáticamente el respaldo previo.", liveEx);
+                    SqliteConnection.ClearAllPools();
+                }
+                catch (Exception liveEx)
+                {
+                    _logger?.Error($"Error al aplicar la base restaurada desde {fullSource}; iniciando rollback automático.", liveEx);
+                    TryRollbackFromPreRestore(preRestorePath);
 
-                throw;
+                    if (liveEx is SqliteException)
+                        throw new InvalidOperationException("No se pudo aplicar la copia de seguridad sobre la base activa. Se restauró automáticamente el respaldo previo.", liveEx);
+
+                    throw;
+                }
             }
 
             _authService?.RevalidateCurrentSession();

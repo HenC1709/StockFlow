@@ -17,6 +17,7 @@ public sealed class UserManagementManager : IUserService
     private readonly IAuthService _authService;
     private readonly IUnitOfWork? _unitOfWork;
     private readonly ISessionRevocationSink? _revocationSink;
+    private readonly IUserSecurityVersionStore? _securityVersionStore;
     private readonly IAppLogger? _logger;
     private readonly Func<DateTime> _utcNow;
 
@@ -27,13 +28,15 @@ public sealed class UserManagementManager : IUserService
         IUnitOfWork? unitOfWork = null,
         ISessionRevocationSink? revocationSink = null,
         IAppLogger? logger = null,
-        Func<DateTime>? utcNow = null)
+        Func<DateTime>? utcNow = null,
+        IUserSecurityVersionStore? securityVersionStore = null)
     {
         _users = users ?? throw new ArgumentNullException(nameof(users));
         _hasher = hasher ?? throw new ArgumentNullException(nameof(hasher));
         _authService = authService ?? throw new ArgumentNullException(nameof(authService));
         _unitOfWork = unitOfWork;
         _revocationSink = revocationSink;
+        _securityVersionStore = securityVersionStore;
         _logger = logger;
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
     }
@@ -90,16 +93,18 @@ public sealed class UserManagementManager : IUserService
 
             user.SetActive(isActive);
             _users.Update(user);
+            // Persist monotonic version inside the SQLite transaction so deactivation/reactivation invalidates
+            // pre-existing tokens atomically at commit time even if post-commit notifications are delayed (L2-C-F01).
+            _securityVersionStore?.IncrementSecurityVersion(user.UserGuid);
 
-            // Defer revocation until the owning outermost transaction commits; discarded automatically on rollback.
-            if (!isActive)
-            {
-                var targetGuid = user.UserGuid;
-                RegisterPostCommit(() => NotifyRevocationSafely(new SessionRevocationNotification(
-                    targetGuid,
-                    SessionRevocationReason.UserDeactivated,
-                    _utcNow())));
-            }
+            // Defer security notification until the owning outermost transaction commits; discarded automatically on rollback.
+            // Notify on both deactivation and reactivation so pre-existing sessions can never revive after reactivation (C5).
+            var targetGuid = user.UserGuid;
+            var reason = isActive ? SessionRevocationReason.UserReactivated : SessionRevocationReason.UserDeactivated;
+            RegisterPostCommit(() => NotifyRevocationSafely(new SessionRevocationNotification(
+                targetGuid,
+                reason,
+                _utcNow())));
         });
     }
 
@@ -117,6 +122,7 @@ public sealed class UserManagementManager : IUserService
             user.SetPasswordHash(passwordHash);
             user.ResetLoginLockout();
             _users.Update(user);
+            _securityVersionStore?.IncrementSecurityVersion(user.UserGuid);
 
             var targetGuid = user.UserGuid;
             RegisterPostCommit(() => NotifyRevocationSafely(new SessionRevocationNotification(

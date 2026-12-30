@@ -60,8 +60,29 @@ Sin credencial individual de dispositivo validada por el servidor, el emparejami
 - La emisión de sesiones remotas utiliza `ICredentialAuthenticator.AuthorizeSessionIssuance(...)`, que revalida el usuario persistido y la huella de credenciales dentro de `BEGIN IMMEDIATE` y verifica la revisión en memoria en orden estricto de bloqueos (`SQLite BEGIN IMMEDIATE` -> `SecurityRevisionTracker._sync`), sin mantener bloqueos durante PBKDF2, HTTP ni `Dispatcher`.
 - Las notificaciones de revocación se registran mediante `IUnitOfWork.RegisterPostCommitAction(...)`, garantizando que solo se disparen tras el commit efectivo de la transacción propietaria y nunca tras un rollback exterior.
 
-## 3. Pendientes explícitamente conservados para fases posteriores
+## 3. Requisitos de Firewall de Windows para validación física LAN (C2)
 
-- **Fase C (Coordinación efectiva de sesiones):** integrar `LanSessionStore` con `ICredentialAuthenticator.AuthorizeSessionIssuance(...)`, `RemoteRequestAuthService.EnsureActiveSessionUser()` y `ISessionRevocationSink` para acreditar de extremo a extremo la emisión, revalidación y revocación de tokens opacos sobre solicitudes HTTP reales.
-- **Fase C/D (Interbloqueos con Dispatcher, apagado y restauración):** evitar interbloqueos entre el `Dispatcher` de WPF (incluyendo el despacho de `SettingsChanged`), el apagado ordenado de Kestrel y la restauración de respaldos (`L2-D04`).
-- **Lote 3 (Respaldo preventivo en conversión remota de moneda):** resolver la autorización del respaldo preventivo invocado durante conversiones de moneda remotas en `SettingsManager.UpdateSettingsAsync` sin depender de la sesión WPF local del anfitrión.
+StockFlow **no** modifica automáticamente el Firewall de Windows ni habilita UPnP. Para validar conectividad real entre 2 o más equipos Windows en una red local del establecimiento:
+
+1. Configurar el perfil de red del equipo anfitrión y de los clientes en **Red Privada** (no Red Pública).
+2. En el PC anfitrión, crear una regla de entrada acotada estrictamente al ejecutable, protocolo TCP, puerto LAN configurado (por defecto `51843`), perfil `Private` y alcance `LocalSubnet`:
+
+```powershell
+New-NetFirewallRule `
+  -DisplayName "StockFlow LAN Host (HTTPS)" `
+  -Direction Inbound `
+  -Action Allow `
+  -Protocol TCP `
+  -LocalPort 51843 `
+  -Program "C:\Ruta\A\StockFlow.exe" `
+  -Profile Private `
+  -RemoteAddress LocalSubnet
+```
+
+3. No abrir reenvío de puertos en el router hacia Internet.
+
+## 4. Pendientes explícitamente conservados para fases posteriores
+
+- **Fase D (UI WPF e integración de arranque/apagado):** conectar `ILanHostController` (`LanHostServer`) al ciclo de vida WPF (`App.xaml.cs`), pantallas de configuración/emparejamiento/login remoto y prevención de interbloqueos entre el `Dispatcher` de WPF (incluyendo `SettingsChanged`), el apagado ordenado de Kestrel y la restauración de respaldos (`L2-D04`).
+- **Fase E (Empaquetado e instalador):** validar publicación self-contained (`scripts/publish-release.ps1` e `installer/StockFlow.iss`) con `<FrameworkReference Include="Microsoft.AspNetCore.App" />` y pruebas físicas en LAN entre equipos Windows reales.
+- **Lote 3 (Endpoints comerciales y respaldo preventivo remoto):** exponer contratos comerciales remotos y resolver la autorización del respaldo preventivo invocado durante conversiones de moneda remotas en `SettingsManager.UpdateSettingsAsync` sin depender de la sesión WPF local del anfitrión.

@@ -13,7 +13,8 @@ public class SqliteDataContext : IDisposable
     private sealed record AmbientTransaction(
         SqliteConnection Connection,
         SqliteTransaction Transaction,
-        List<Action> PostCommitActions);
+        List<Action> PostCommitActions,
+        List<Action> RollbackActions);
 
     private readonly object _schemaLock = new();
     private readonly AsyncLocal<AmbientTransaction?> _ambientTransaction = new();
@@ -111,7 +112,8 @@ public class SqliteDataContext : IDisposable
         using var connection = CreateRawOpenConnection();
         using var transaction = connection.BeginTransaction(IsolationLevel.Serializable, deferred: false);
         var postCommitActions = new List<Action>();
-        _ambientTransaction.Value = new AmbientTransaction(connection, transaction, postCommitActions);
+        var rollbackActions = new List<Action>();
+        _ambientTransaction.Value = new AmbientTransaction(connection, transaction, postCommitActions, rollbackActions);
         var committed = false;
 
         try
@@ -137,10 +139,24 @@ public class SqliteDataContext : IDisposable
         finally
         {
             _ambientTransaction.Value = null;
-            if (committed && postCommitActions.Count > 0)
+            if (committed)
             {
                 foreach (var postCommitAction in postCommitActions)
                     postCommitAction();
+            }
+            else if (rollbackActions.Count > 0)
+            {
+                foreach (var rollbackAction in rollbackActions)
+                {
+                    try
+                    {
+                        rollbackAction();
+                    }
+                    catch
+                    {
+                        // Never mask the original rollback cause.
+                    }
+                }
             }
         }
     }
@@ -158,6 +174,18 @@ public class SqliteDataContext : IDisposable
             ambient.PostCommitActions.Add(action);
         else
             action();
+    }
+
+    /// <summary>
+    /// Registers a cleanup callback executed only if the owning outermost transaction fails or rolls back.
+    /// </summary>
+    public void RegisterRollbackAction(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        var ambient = _ambientTransaction.Value;
+        if (ambient != null)
+            ambient.RollbackActions.Add(action);
     }
 
     /// <summary>

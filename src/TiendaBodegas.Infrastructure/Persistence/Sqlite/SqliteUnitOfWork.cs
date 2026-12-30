@@ -25,4 +25,6 @@ public sealed class SqliteUnitOfWork : IUnitOfWork
 
     /// <inheritdoc />
     public void RegisterPostCommitAction(Action action) => _context.RegisterPostCommitAction(action);
+
+    public void RegisterRollbackAction(Action action) => _context.RegisterRollbackAction(action);
 }

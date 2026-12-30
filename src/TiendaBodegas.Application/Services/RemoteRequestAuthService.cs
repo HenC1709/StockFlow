@@ -11,7 +11,8 @@ namespace TiendaBodegas.Application.Services;
 public sealed record ServerValidatedSessionActor(
     Guid UserGuid,
     string PasswordHashFingerprint,
-    string? SessionId = null);
+    string? SessionId = null,
+    long PersistedSecurityVersion = 0);
 
 /// <summary>
 /// Scoped per-request <see cref="IAuthService"/> implementation for remote LAN operations.
@@ -25,18 +26,22 @@ public sealed class RemoteRequestAuthService : IAuthService
 
     private readonly IUserRepository _users;
     private readonly ISessionRevocationSink? _revocationSink;
+    private readonly IUserSecurityVersionStore? _securityVersionStore;
 
     private Guid _boundUserGuid;
     private string _boundPasswordHashFingerprint = string.Empty;
     private string? _boundSessionId;
+    private long _boundPersistedSecurityVersion;
     private User? _currentUser;
 
     public RemoteRequestAuthService(
         IUserRepository users,
-        ISessionRevocationSink? revocationSink = null)
+        ISessionRevocationSink? revocationSink = null,
+        IUserSecurityVersionStore? securityVersionStore = null)
     {
         _users = users ?? throw new ArgumentNullException(nameof(users));
         _revocationSink = revocationSink;
+        _securityVersionStore = securityVersionStore;
     }
 
     /// <summary>Gets whether this scoped instance has been initialized with a server-validated actor.</summary>
@@ -73,11 +78,12 @@ public sealed class RemoteRequestAuthService : IAuthService
             throw new InvalidOperationException("La identidad de este ámbito remoto ya fue inicializada y no puede reasignarse.");
 
         var persisted = _users.GetByGuid(actor.UserGuid);
-        ValidatePersistedActor(persisted, actor.UserGuid, actor.PasswordHashFingerprint, actor.SessionId);
+        ValidatePersistedActor(persisted, actor.UserGuid, actor.PasswordHashFingerprint, actor.SessionId, actor.PersistedSecurityVersion);
 
         _boundUserGuid = actor.UserGuid;
         _boundPasswordHashFingerprint = actor.PasswordHashFingerprint;
         _boundSessionId = actor.SessionId;
+        _boundPersistedSecurityVersion = actor.PersistedSecurityVersion;
         _currentUser = persisted;
         return persisted!;
     }
@@ -110,7 +116,7 @@ public sealed class RemoteRequestAuthService : IAuthService
         var persisted = _users.GetByGuid(_boundUserGuid);
         try
         {
-            ValidatePersistedActor(persisted, _boundUserGuid, _boundPasswordHashFingerprint, _boundSessionId);
+            ValidatePersistedActor(persisted, _boundUserGuid, _boundPasswordHashFingerprint, _boundSessionId, _boundPersistedSecurityVersion);
         }
         catch
         {
@@ -154,7 +160,8 @@ public sealed class RemoteRequestAuthService : IAuthService
         User? persisted,
         Guid userGuid,
         string expectedPasswordHashFingerprint,
-        string? sessionId)
+        string? sessionId,
+        long expectedPersistedSecurityVersion)
     {
         if (persisted == null)
         {
@@ -172,6 +179,13 @@ public sealed class RemoteRequestAuthService : IAuthService
         {
             NotifySessionInvalidatedSafely(sessionId, userGuid, SessionRevocationReason.CredentialsChanged);
             throw new InvalidOperationException("Las credenciales de la cuenta cambiaron. Inicie sesión nuevamente.");
+        }
+
+        if (_securityVersionStore != null
+            && _securityVersionStore.GetSecurityVersion(userGuid) != expectedPersistedSecurityVersion)
+        {
+            NotifySessionInvalidatedSafely(sessionId, userGuid, SessionRevocationReason.UserDeactivated);
+            throw new InvalidOperationException("La sesión fue invalidada por un cambio de seguridad de la cuenta. Inicie sesión nuevamente.");
         }
     }
 

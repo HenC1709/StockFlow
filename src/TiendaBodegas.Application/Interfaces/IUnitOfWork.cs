@@ -21,4 +21,10 @@ public interface IUnitOfWork
     /// Discarded automatically on rollback; executes immediately if no transaction is active.
     /// </summary>
     void RegisterPostCommitAction(Action action) => action();
+
+    /// <summary>
+    /// Registers a cleanup action to execute strictly if the owning (outermost) transaction rolls back or fails.
+    /// Discarded automatically on commit; no-op if no transaction is active.
+    /// </summary>
+    void RegisterRollbackAction(Action action) { }
 }

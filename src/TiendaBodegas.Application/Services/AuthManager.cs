@@ -32,6 +32,7 @@ public sealed partial class AuthManager : IAuthService, IUserService, ICredentia
     private readonly IPasswordHasher _hasher;
     private readonly IUnitOfWork? _unitOfWork;
     private readonly ISessionRevocationSink? _revocationSink;
+    private readonly IUserSecurityVersionStore? _securityVersionStore;
     private readonly IAppLogger? _logger;
     private readonly UserManagementManager _userManagement;
     private readonly string _dataDirectory;
@@ -56,12 +57,14 @@ public sealed partial class AuthManager : IAuthService, IUserService, ICredentia
         Func<DateTime>? utcNow = null,
         IUnitOfWork? unitOfWork = null,
         ISessionRevocationSink? revocationSink = null,
-        IAppLogger? logger = null)
+        IAppLogger? logger = null,
+        IUserSecurityVersionStore? securityVersionStore = null)
     {
         _users = users;
         _hasher = hasher;
         _unitOfWork = unitOfWork;
         _revocationSink = revocationSink;
+        _securityVersionStore = securityVersionStore;
         _logger = logger;
         _dataDirectory = string.IsNullOrWhiteSpace(dataDirectory)
             ? Path.Combine(Path.GetTempPath(), "StockFlow")
@@ -77,7 +80,8 @@ public sealed partial class AuthManager : IAuthService, IUserService, ICredentia
             _unitOfWork,
             _revocationSink,
             _logger,
-            _utcNow);
+            _utcNow,
+            _securityVersionStore);
 
         CleanupLegacyRecoveryFile();
     }
@@ -220,8 +224,9 @@ public sealed partial class AuthManager : IAuthService, IUserService, ICredentia
             }
 
             var securityRevision = _revocationSink?.GetUserSecurityRevision(latest.UserGuid) ?? 0L;
+            var persistedSecurityVersion = _securityVersionStore?.GetSecurityVersion(latest.UserGuid) ?? 0L;
             var passwordFingerprint = ComputePasswordHashFingerprint(latest.PasswordHash);
-            return new CredentialAuthenticationResult(latest, passwordFingerprint, securityRevision);
+            return new CredentialAuthenticationResult(latest, passwordFingerprint, securityRevision, persistedSecurityVersion);
         });
     }
 
@@ -256,6 +261,10 @@ public sealed partial class AuthManager : IAuthService, IUserService, ICredentia
 
             if (!VerifyPasswordHashFingerprint(latest.PasswordHash, authenticationResult.PasswordHashFingerprint))
                 throw new InvalidOperationException("Las credenciales de la cuenta cambiaron. Inicie sesión nuevamente.");
+
+            var latestPersistedVersion = _securityVersionStore?.GetSecurityVersion(latest.UserGuid) ?? 0L;
+            if (latestPersistedVersion != authenticationResult.PersistedSecurityVersion)
+                throw new InvalidOperationException("El estado de seguridad de la cuenta cambió. Inicie sesión nuevamente.");
 
             if (_revocationSink is SecurityRevisionTracker tracker)
             {
@@ -435,6 +444,7 @@ public sealed partial class AuthManager : IAuthService, IUserService, ICredentia
             latestAdmin.SetRecoveryKeyHash(newRecoveryHash);
             latestAdmin.ResetLoginLockout();
             _users.Update(latestAdmin);
+            _securityVersionStore?.IncrementSecurityVersion(latestAdmin.UserGuid);
 
             var adminGuid = latestAdmin.UserGuid;
             RegisterPostCommit(() => NotifyRevocationSafely(new SessionRevocationNotification(

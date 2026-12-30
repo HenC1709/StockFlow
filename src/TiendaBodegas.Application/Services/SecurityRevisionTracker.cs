@@ -10,6 +10,8 @@ public sealed class SecurityRevisionTracker : ISessionRevocationSink
 {
     private readonly object _sync = new();
     private readonly Dictionary<Guid, long> _userRevisions = new();
+    private readonly List<Action<SessionRevocationNotification>> _userSubscriptions = new();
+    private readonly List<Action<SessionRevocationReason>> _allSubscriptions = new();
     private long _globalRevision;
     private Action<SessionRevocationNotification>? _userRevocationHandler;
     private Action<SessionRevocationReason>? _allSessionsRevocationHandler;
@@ -26,6 +28,24 @@ public sealed class SecurityRevisionTracker : ISessionRevocationSink
             _userRevocationHandler = onUserSecurityChanged;
             _allSessionsRevocationHandler = onAllSessionsRevoked;
         }
+    }
+
+    /// <summary>
+    /// Registers an independent revocation listener and returns a disposable handle to detach it on shutdown.
+    /// </summary>
+    public IDisposable Subscribe(
+        Action<SessionRevocationNotification>? onUserSecurityChanged,
+        Action<SessionRevocationReason>? onAllSessionsRevoked = null)
+    {
+        lock (_sync)
+        {
+            if (onUserSecurityChanged != null)
+                _userSubscriptions.Add(onUserSecurityChanged);
+            if (onAllSessionsRevoked != null)
+                _allSubscriptions.Add(onAllSessionsRevoked);
+        }
+
+        return new SubscriptionHandle(this, onUserSecurityChanged, onAllSessionsRevoked);
     }
 
     /// <inheritdoc />
@@ -67,6 +87,7 @@ public sealed class SecurityRevisionTracker : ISessionRevocationSink
         ArgumentNullException.ThrowIfNull(notification);
 
         Action<SessionRevocationNotification>? handler;
+        Action<SessionRevocationNotification>[] listeners;
         lock (_sync)
         {
             if (notification.UserGuid != Guid.Empty)
@@ -76,33 +97,130 @@ public sealed class SecurityRevisionTracker : ISessionRevocationSink
             }
 
             handler = _userRevocationHandler;
+            listeners = _userSubscriptions.Count > 0 ? _userSubscriptions.ToArray() : Array.Empty<Action<SessionRevocationNotification>>();
+        }
+
+        // Invoke every listener independently so a failing external handler never prevents session store eviction.
+        Exception? firstFailure = null;
+        foreach (var listener in listeners)
+        {
+            try
+            {
+                listener(notification);
+            }
+            catch (Exception ex)
+            {
+                firstFailure ??= ex;
+            }
+        }
+
+        if (handler != null)
+        {
+            try
+            {
+                handler(notification);
+            }
+            catch (Exception ex)
+            {
+                firstFailure ??= ex;
+            }
+        }
+
+        if (firstFailure != null)
+            throw firstFailure;
+    }
+
+    /// <inheritdoc />
+    public void NotifySessionInvalidated(string? sessionId, Guid userGuid, SessionRevocationReason reason)
+    {
+        var notification = new SessionRevocationNotification(userGuid, reason, DateTime.UtcNow, sessionId);
+        Action<SessionRevocationNotification>? handler;
+        Action<SessionRevocationNotification>[] listeners;
+        lock (_sync)
+        {
+            handler = _userRevocationHandler;
+            listeners = _userSubscriptions.Count > 0 ? _userSubscriptions.ToArray() : Array.Empty<Action<SessionRevocationNotification>>();
+        }
+
+        foreach (var listener in listeners)
+        {
+            try
+            {
+                listener(notification);
+            }
+            catch
+            {
+            }
         }
 
         handler?.Invoke(notification);
     }
 
     /// <inheritdoc />
-    public void NotifySessionInvalidated(string? sessionId, Guid userGuid, SessionRevocationReason reason)
-    {
-        Action<SessionRevocationNotification>? handler;
-        lock (_sync)
-        {
-            handler = _userRevocationHandler;
-        }
-
-        handler?.Invoke(new SessionRevocationNotification(userGuid, reason, DateTime.UtcNow, sessionId));
-    }
-
-    /// <inheritdoc />
     public void NotifyAllSessionsRevoked(SessionRevocationReason reason)
     {
         Action<SessionRevocationReason>? handler;
+        Action<SessionRevocationReason>[] listeners;
         lock (_sync)
         {
             _globalRevision++;
             handler = _allSessionsRevocationHandler;
+            listeners = _allSubscriptions.Count > 0 ? _allSubscriptions.ToArray() : Array.Empty<Action<SessionRevocationReason>>();
         }
 
-        handler?.Invoke(reason);
+        Exception? firstFailure = null;
+        foreach (var listener in listeners)
+        {
+            try
+            {
+                listener(reason);
+            }
+            catch (Exception ex)
+            {
+                firstFailure ??= ex;
+            }
+        }
+
+        if (handler != null)
+        {
+            try
+            {
+                handler(reason);
+            }
+            catch (Exception ex)
+            {
+                firstFailure ??= ex;
+            }
+        }
+
+        if (firstFailure != null)
+            throw firstFailure;
+    }
+
+    private void Unsubscribe(
+        Action<SessionRevocationNotification>? onUserSecurityChanged,
+        Action<SessionRevocationReason>? onAllSessionsRevoked)
+    {
+        lock (_sync)
+        {
+            if (onUserSecurityChanged != null)
+                _userSubscriptions.Remove(onUserSecurityChanged);
+            if (onAllSessionsRevoked != null)
+                _allSubscriptions.Remove(onAllSessionsRevoked);
+        }
+    }
+
+    private sealed class SubscriptionHandle(
+        SecurityRevisionTracker owner,
+        Action<SessionRevocationNotification>? userHandler,
+        Action<SessionRevocationReason>? allHandler) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                owner.Unsubscribe(userHandler, allHandler);
+        }
     }
 }

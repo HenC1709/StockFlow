@@ -8,6 +8,7 @@ using TiendaBodegas.Infrastructure.Persistence;
 using TiendaBodegas.Infrastructure.Persistence.Sqlite;
 using TiendaBodegas.Infrastructure.Persistence.Sqlite.Repositories;
 using TiendaBodegas.Infrastructure.Services;
+using TiendaBodegas.LanHost;
 using TiendaBodegas.UI.Services;
 using TiendaBodegas.UI.ViewModels;
 using TiendaBodegas.UI.Views;
@@ -30,6 +31,9 @@ public static class DependencyInjection
         services.AddSingleton<IUnitOfWork, SqliteUnitOfWork>();
         services.AddSingleton<IAppLogger>(sp =>
             new SerilogAppLogger(AppDataPaths.GetLogsDirectory(sp.GetRequiredService<SqliteDataContext>().DataDirectory)));
+        services.AddSingleton<DatabaseRestoreCoordinator>();
+        services.AddSingleton<IDatabaseRestoreCoordinator>(sp => sp.GetRequiredService<DatabaseRestoreCoordinator>());
+        services.AddSingleton<IUserSecurityVersionStore, SqliteUserSecurityVersionStore>();
         services.AddSingleton<IDatabaseBackupService, SqliteBackupService>();
         services.AddSingleton<IProofStorageService>(sp =>
             new LocalProofStorageService(sp.GetRequiredService<SqliteDataContext>().DataDirectory));
@@ -79,7 +83,8 @@ public static class DependencyInjection
             sp.GetRequiredService<SqliteDataContext>().DataDirectory,
             unitOfWork: sp.GetRequiredService<IUnitOfWork>(),
             revocationSink: sp.GetRequiredService<ISessionRevocationSink>(),
-            logger: sp.GetService<IAppLogger>()));
+            logger: sp.GetService<IAppLogger>(),
+            securityVersionStore: sp.GetService<IUserSecurityVersionStore>()));
         services.AddSingleton<ICredentialAuthenticator>(sp => sp.GetRequiredService<AuthManager>());
         services.AddSingleton<IAuthService>(sp => sp.GetRequiredService<AuthManager>());
         services.AddSingleton<IUserService>(sp => sp.GetRequiredService<AuthManager>());
@@ -126,87 +131,16 @@ public static class DependencyInjection
     /// </summary>
     public static IServiceCollection AddTiendaBodegasRemoteRequestServices(
         this IServiceCollection remoteServices,
-        IServiceProvider hostRootProvider)
-    {
-        ArgumentNullException.ThrowIfNull(remoteServices);
-        ArgumentNullException.ThrowIfNull(hostRootProvider);
-
-        // Register shared host-owned singletons via instance overloads so the remote container never owns their disposal.
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<SqliteDataContext>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IUnitOfWork>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IAppLogger>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IDatabaseBackupService>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IProofStorageService>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<ISettingsRuntimeCoordinator>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<ISessionRevocationSink>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<ICredentialAuthenticator>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IPasswordHasher>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IExchangeRateService>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IQrSigningKeyProvider>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IQrCodeService>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IBarcodeService>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IBarcodeDecoder>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IQrDecoder>());
-
-        // Stateless thread-safe SQLite repositories shared across local and remote scopes.
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<ISupplierRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IProductRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IStockMovementRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IProductModificationRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IMarketComboRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IDispatchRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IStoreCreditRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<ICustomerCreditRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<ICashClosureRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<ISettingsRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IIdempotencyRepository>());
-        remoteServices.AddSingleton(hostRootProvider.GetRequiredService<IUserRepository>());
-
-        // Per-request Scoped identity and identity-dependent Application managers (zero shared mutable session state).
-        remoteServices.AddScoped<RemoteRequestAuthService>();
-        remoteServices.AddScoped<IAuthService>(sp => sp.GetRequiredService<RemoteRequestAuthService>());
-        remoteServices.AddScoped<IUserService, UserManagementManager>();
-        remoteServices.AddScoped<IInventoryService, InventoryManager>();
-        remoteServices.AddScoped<ICatalogService, CatalogManager>();
-        remoteServices.AddScoped<IDispatchService, DispatchManager>();
-        remoteServices.AddScoped<IStoreCreditService, StoreCreditManager>();
-        remoteServices.AddScoped<ICustomerCreditService, CustomerCreditManager>();
-        remoteServices.AddScoped<ICashClosureService, CashClosureManager>();
-        remoteServices.AddScoped<IEmployeeAuditService, EmployeeAuditManager>();
-        remoteServices.AddScoped<ISettingsService>(sp => new SettingsManager(
-            sp.GetRequiredService<ISettingsRepository>(),
-            sp.GetRequiredService<IProductRepository>(),
-            sp.GetRequiredService<IExchangeRateService>(),
-            sp.GetRequiredService<IUnitOfWork>(),
-            sp.GetRequiredService<IStockMovementRepository>(),
-            sp.GetRequiredService<IDispatchRepository>(),
-            sp.GetRequiredService<IStoreCreditRepository>(),
-            sp.GetRequiredService<IAuthService>(),
-            sp.GetRequiredService<IDatabaseBackupService>(),
-            sp.GetRequiredService<ICustomerCreditRepository>(),
-            sp.GetRequiredService<ISettingsRuntimeCoordinator>(),
-            allowLocalThemeMutation: false));
-        remoteServices.AddScoped<IQrScannerService, QrScannerManager>();
-        remoteServices.AddScoped<IBarcodeScannerService, BarcodeScannerManager>();
-
-        return remoteServices;
-    }
+        IServiceProvider hostRootProvider) =>
+        LanRemoteServicesRegistration.AddTiendaBodegasRemoteRequestServices(remoteServices, hostRootProvider);
 
     /// <summary>
     /// Builds a validated remote-request <see cref="ServiceProvider"/> sharing the host's infrastructure singletons.
     /// </summary>
     public static ServiceProvider CreateRemoteRequestServiceProvider(
         IServiceProvider hostRootProvider,
-        bool validateScopes = true)
-    {
-        var remoteServices = new ServiceCollection();
-        remoteServices.AddTiendaBodegasRemoteRequestServices(hostRootProvider);
-        return remoteServices.BuildServiceProvider(new ServiceProviderOptions
-        {
-            ValidateScopes = validateScopes,
-            ValidateOnBuild = validateScopes
-        });
-    }
+        bool validateScopes = true) =>
+        LanRemoteServicesRegistration.CreateRemoteRequestServiceProvider(hostRootProvider, validateScopes);
 
     internal static void DispatchToWpfUiThread(Action action)
     {

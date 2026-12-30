@@ -8,7 +8,8 @@ namespace TiendaBodegas.Application.Interfaces;
 public sealed record CredentialAuthenticationResult(
     User User,
     string PasswordHashFingerprint,
-    long SecurityRevision);
+    long SecurityRevision,
+    long PersistedSecurityVersion = 0);
 
 /// <summary>
 /// Verifies user credentials against persisted accounts (PBKDF2, constant-work dummy hash, lockout,
